@@ -71,6 +71,8 @@ extern void j716f_buttons_inject_mask(uint32_t mask) __attribute__((weak_import)
 extern void tb371fc_touch_snapshot(char *buf, size_t cap) __attribute__((weak_import));
 extern bool tb371fc_touch_set_cal(uint32_t xmin, uint32_t xmax, uint32_t ymin, uint32_t ymax,
                                   int swap_xy, int flip_x, int flip_y) __attribute__((weak_import));
+extern void tb371fc_wifi_snapshot(char *buf, size_t cap) __attribute__((weak_import));
+extern bool tb371fc_wifi_request_mode(uint32_t mode) __attribute__((weak_import));
 
 volatile uint32_t j716f_usb_stage = 0;
 volatile uint32_t j716f_usb_events = 0;
@@ -971,6 +973,32 @@ static void handleCommand(TerminalSession &s, const char *raw) {
         s.pendingRebootAction = action;
         IOLog("[J716F usb] %s\n", buf);
         s.reply.writeStr(buf);
+    } else if (strEq(raw, "wifi") || strEq(raw, "wifi.status")) {
+        if (&tb371fc_wifi_snapshot) {
+            char wbuf[1024];
+            tb371fc_wifi_snapshot(wbuf, sizeof(wbuf));
+            s.reply.writeStr(wbuf);
+        } else {
+            s.reply.writeStr("[usb] WIFI: unavailable\r\n");
+        }
+    } else if (strEq(raw, "wifi.probe") || strStarts(raw, "wifi.probe ")) {
+        uint32_t mode = 5u;
+        if (strStarts(raw, "wifi.probe ")) {
+            const char *p = raw + 11;
+            bool ok1 = false;
+            const uint32_t parsed = parseUint(p, &ok1);
+            if (ok1) mode = parsed;
+        }
+        if (!&tb371fc_wifi_request_mode) {
+            s.reply.writeStr("[usb] WIFI: probe unavailable\r\n");
+        } else if (mode < 1u || mode > 5u) {
+            s.reply.writeStr("[usb] usage: wifi.probe [1..5]\r\n");
+        } else {
+            const bool ok = tb371fc_wifi_request_mode(mode);
+            snprintf(buf, sizeof(buf), "[usb] WIFI: probe mode=%u %s\r\n",
+                     mode, ok ? "started" : "busy");
+            s.reply.writeStr(buf);
+        }
     } else if (strEq(raw, "touch.power") || strEq(raw, "button.power")) {
         const bool ok = startUsbPowerPulse();
         s.reply.writeStr(ok ? "[usb] BUTTON: power key pulse (80ms) started\r\n"

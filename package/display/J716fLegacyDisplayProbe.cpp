@@ -42,6 +42,7 @@ extern "C" void j716f_buttons_probe(void);
 extern "C" void j716f_cpufreq_probe(void);
 extern "C" void j716f_battery_probe(void);
 extern "C" void j716f_gpu_probe(void);
+extern "C" void tb371fc_wifi_probe(void);
 
 namespace {
 IOService *g_pending_display = nullptr;
@@ -323,6 +324,7 @@ void native_legacy_display_late_probe(void) {
   j716f_cpufreq_probe();
   j716f_battery_probe();
   j716f_gpu_probe();
+  tb371fc_wifi_probe();
 
   IOService *display = g_pending_display;
   if (!display) return;

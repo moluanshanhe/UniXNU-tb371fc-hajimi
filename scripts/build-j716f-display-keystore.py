@@ -713,6 +713,8 @@ def main() -> None:
     smmu_srcs = sorted(smmu_dir.glob('ArmSmmu4K*.c'))
     usb_dir = ROOT / 'kits/j716f/usb'
     usb_cdc_src = usb_dir / 'J716fUsbDebugCdc.cpp'
+    wifi_dir = ROOT / 'kits/j716f/wifi'
+    wifi_probe_src = wifi_dir / 'Tb371fcWifiProbe.cpp'
 
     for src in (
         legacy_src,
@@ -747,6 +749,7 @@ def main() -> None:
         *adreno_fw_srcs,
         *smmu_srcs,
         usb_cdc_src,
+        wifi_probe_src,
     ):
         require(src.is_file(), f'missing source: {src}')
 
@@ -950,6 +953,7 @@ def main() -> None:
     adreno_fw_objs = [OUT / f'{s.stem}.o' for s in adreno_fw_srcs]
     smmu_objs = [OUT / f'{s.stem}.o' for s in smmu_srcs]
     usb_cdc_obj = OUT / 'J716fUsbDebugCdc.o'
+    wifi_probe_obj = OUT / 'Tb371fcWifiProbe.o'
 
     # Optional local-only GMU & SQE firmware embedding (never required for public/CI builds).
     gmu_fw_path: Path | None = None
@@ -1234,6 +1238,13 @@ def main() -> None:
         ['-I', str(usb_dir), '-I', str(input_dir)],
         allow_warnings=False,
     )
+    compile_cxx_from_record(
+        record,
+        wifi_probe_src,
+        wifi_probe_obj,
+        ['-I', str(wifi_dir), '-I', str(input_dir)],
+        allow_warnings=False,
+    )
 
     # 7. Archive libNativeLegacyDisplay.late.a and write build-report.json
     archive = OUT / 'libNativeLegacyDisplay.late.a'
@@ -1275,6 +1286,7 @@ def main() -> None:
         *adreno_fw_objs,
         *smmu_objs,
         usb_cdc_obj,
+        wifi_probe_obj,
     ]
     run([ar, 'rcs', archive, *members])
 
@@ -1313,6 +1325,7 @@ def main() -> None:
         *adreno_fw_srcs,
         *smmu_srcs,
         usb_cdc_src,
+        wifi_probe_src,
     ]
     def rel_key(p: Path) -> str:
         return os.path.relpath(p, ROOT)
