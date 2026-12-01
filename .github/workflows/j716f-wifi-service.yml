@@ -51,7 +51,22 @@ jobs:
 
       - name: Fetch locked Ath12kWifi and wpa_supplicant sources
         working-directory: Ath12kWifi
-        run: python3 tools/fetch-sources.py
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          lock = json.loads(Path("tools/source-lock.json").read_text())["freebsd"]
+          d = Path("deps/freebsd")
+          d.mkdir(parents=True, exist_ok=True)
+          paths = [p.strip("/") for p in lock["paths"]]
+          subprocess.run(["git", "-C", str(d), "init", "-q"], check=True)
+          subprocess.run(["git", "-C", str(d), "remote", "add", "origin", lock["url"]], check=True)
+          subprocess.run(["git", "-C", str(d), "sparse-checkout", "init", "--cone"], check=True)
+          subprocess.run(["git", "-C", str(d), "sparse-checkout", "set", *paths], check=True)
+          subprocess.run(["git", "-C", str(d), "fetch", "--depth=1", "--filter=blob:none", "origin", lock["commit"]], check=True)
+          subprocess.run(["git", "-C", str(d), "checkout", "--detach", "FETCH_HEAD"], check=True)
+          PY
+          python3 tools/fetch-sources.py
 
       - name: Extract System/Library/xpc/launchd.plist from 21H461 OS DMG
         run: |
