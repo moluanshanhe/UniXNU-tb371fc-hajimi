@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   build-wifi-service:
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - name: Checkout device repo
@@ -48,25 +48,6 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
-      - name: Fetch locked Ath12kWifi and wpa_supplicant sources
-        working-directory: Ath12kWifi
-        run: |
-          python3 - <<'PY'
-          import json, subprocess
-          from pathlib import Path
-          lock = json.loads(Path("tools/source-lock.json").read_text())["freebsd"]
-          d = Path("deps/freebsd")
-          d.mkdir(parents=True, exist_ok=True)
-          paths = [p.strip("/") for p in lock["paths"]]
-          subprocess.run(["git", "-C", str(d), "init", "-q"], check=True)
-          subprocess.run(["git", "-C", str(d), "remote", "add", "origin", lock["url"]], check=True)
-          subprocess.run(["git", "-C", str(d), "sparse-checkout", "init", "--cone"], check=True)
-          subprocess.run(["git", "-C", str(d), "sparse-checkout", "set", *paths], check=True)
-          subprocess.run(["git", "-C", str(d), "fetch", "--depth=1", "--filter=blob:none", "origin", lock["commit"]], check=True)
-          subprocess.run(["git", "-C", str(d), "checkout", "--detach", "FETCH_HEAD"], check=True)
-          PY
-          python3 tools/fetch-sources.py
 
       - name: Extract System/Library/xpc/launchd.plist from 21H461 OS DMG
         run: |
@@ -148,6 +129,25 @@ jobs:
                   subprocess.run(["hdiutil", "detach", "-force", str(target)], check=False)
               dmg_path.unlink(missing_ok=True)
           PY
+
+      - name: Fetch locked Ath12kWifi and wpa_supplicant sources
+        working-directory: Ath12kWifi
+        run: |
+          python3 - <<'PY'
+          import json, subprocess
+          from pathlib import Path
+          lock = json.loads(Path("tools/source-lock.json").read_text())["freebsd"]
+          d = Path("deps/freebsd")
+          d.mkdir(parents=True, exist_ok=True)
+          paths = [p.strip("/") for p in lock["paths"]]
+          subprocess.run(["git", "-C", str(d), "init", "-q"], check=True)
+          subprocess.run(["git", "-C", str(d), "remote", "add", "origin", lock["url"]], check=True)
+          subprocess.run(["git", "-C", str(d), "sparse-checkout", "init", "--cone"], check=True)
+          subprocess.run(["git", "-C", str(d), "sparse-checkout", "set", *paths], check=True)
+          subprocess.run(["git", "-C", str(d), "fetch", "--depth=1", "--filter=blob:none", "origin", lock["commit"]], check=True)
+          subprocess.run(["git", "-C", str(d), "checkout", "--detach", "FETCH_HEAD"], check=True)
+          PY
+          python3 tools/fetch-sources.py
 
       - name: Build and sign TB371FC Wi-Fi supplicant service
         env:
