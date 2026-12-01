@@ -73,6 +73,9 @@ extern bool tb371fc_touch_set_cal(uint32_t xmin, uint32_t xmax, uint32_t ymin, u
                                   int swap_xy, int flip_x, int flip_y) __attribute__((weak_import));
 extern void tb371fc_wifi_snapshot(char *buf, size_t cap) __attribute__((weak_import));
 extern bool tb371fc_wifi_request_mode(uint32_t mode) __attribute__((weak_import));
+extern void j716f_wifi_snapshot(char *buf, size_t cap) __attribute__((weak_import));
+extern void j716f_wifi_log(char *buf, size_t cap) __attribute__((weak_import));
+extern volatile uint32_t tb371_wifi_stats[28] __attribute__((weak_import));
 
 volatile uint32_t j716f_usb_stage = 0;
 volatile uint32_t j716f_usb_events = 0;
@@ -974,12 +977,26 @@ static void handleCommand(TerminalSession &s, const char *raw) {
         IOLog("[J716F usb] %s\n", buf);
         s.reply.writeStr(buf);
     } else if (strEq(raw, "wifi") || strEq(raw, "wifi.status")) {
-        if (&tb371fc_wifi_snapshot) {
+        if (&j716f_wifi_snapshot && &tb371_wifi_stats && tb371_wifi_stats[0] != 0u) {
+            static char wbuf[24576];
+            wbuf[0] = '\0';
+            j716f_wifi_snapshot(wbuf, sizeof(wbuf));
+            s.reply.writeStr(wbuf);
+        } else if (&tb371fc_wifi_snapshot) {
             char wbuf[1024];
             tb371fc_wifi_snapshot(wbuf, sizeof(wbuf));
             s.reply.writeStr(wbuf);
         } else {
             s.reply.writeStr("[usb] WIFI: unavailable\r\n");
+        }
+    } else if (strEq(raw, "wifi.log")) {
+        if (&j716f_wifi_log) {
+            static char wlbuf[65536];
+            wlbuf[0] = '\0';
+            j716f_wifi_log(wlbuf, sizeof(wlbuf));
+            s.reply.writeStr(wlbuf);
+        } else {
+            s.reply.writeStr("[usb] WIFILOG: unavailable\r\n");
         }
     } else if (strEq(raw, "wifi.probe") || strStarts(raw, "wifi.probe ")) {
         uint32_t mode = 5u;

@@ -9,3 +9,4 @@ j716f-skip-setup.patch
 j716f-proc-churn.patch
 j716f-jetsam-floor.patch
 j716f-panic-bootloader.patch
+j716f-wifi-service-mount.patch
