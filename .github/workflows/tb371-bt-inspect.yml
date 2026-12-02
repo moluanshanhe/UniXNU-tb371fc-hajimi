@@ -1,0 +1,128 @@
+name: TB371FC Inspect iPadOS 17.7.11 Bluetooth Stack
+
+# Mounts the 21H461 OS DMG on macOS and extracts static metadata, launchd plists,
+# entitlements, string/function references, and targeted disassembly snippets for
+# designing the version-locked arm64 QcaBTType0 adapter. Exports ZERO Apple binaries.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/tb371-bt-inspect.yml"
+      - "scripts/inspect-tb371-bluetooth-ios17.py"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tb371-bt-inspect-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  inspect-ios17-bt:
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - name: Checkout device repo
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Checkout UniXNU core (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: e7bddb9a7eecdcf81f36da9fa38bd9d4d3f155c2
+          path: UniXNU
+
+      - name: Select Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Mount 21H461 OS DMG and inspect bluetoothd & BlueTool
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, plistlib, re, subprocess, sys, tomllib, zipfile
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("UniXNU/scripts").resolve()))
+          from unixnu.ipsw import RangeFile
+
+          prof = tomllib.loads(Path("UniXNU/profiles/os/ipados-17.7.11-21H461/profile.toml").read_text())
+          url = prof["ipsw"]["url"]
+          dmg_name = "044-76040-038.dmg"
+          expected_sha = prof["ipsw"]["sha256"][dmg_name]
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          dmg_path = temp / dmg_name
+          mnt_base = temp / "os-mnt"
+          mnt_base.mkdir(parents=True, exist_ok=True)
+          out_dir = temp / "bt-inspect"
+
+          print(f"Downloading {dmg_name} via parallel HTTP range requests...")
+          rf = RangeFile(url)
+          with zipfile.ZipFile(rf) as zf:
+              info = zf.getinfo(dmg_name)
+              digest = hashlib.sha256()
+              done = 0
+              with zf.open(dmg_name) as src, dmg_path.open("wb") as dst:
+                  with rf.prefetch(rf.tell(), info.compress_size, 64):
+                      while chunk := src.read(8 << 20):
+                          dst.write(chunk)
+                          digest.update(chunk)
+                          done += len(chunk)
+          actual_sha = digest.hexdigest()
+          print(f"Extracted {dmg_name}: {done} bytes, sha256={actual_sha}")
+          if actual_sha != expected_sha:
+              raise SystemExit(f"SHA256 mismatch: expected {expected_sha}, got {actual_sha}")
+
+          attach = subprocess.run(
+              ["hdiutil", "attach", "-readonly", "-nobrowse", "-noverify",
+               "-mountrandom", str(mnt_base), "-plist", str(dmg_path)],
+              check=True, capture_output=True,
+          )
+          parsed = plistlib.loads(attach.stdout)
+          entities = parsed.get("system-entities", [])
+          whole_disks = []
+          mount_points = []
+          for ent in entities:
+              dev = ent.get("dev-entry", "")
+              if re.fullmatch(r"/dev/disk\d+", dev):
+                  whole_disks.append(dev)
+              mp = ent.get("mount-point")
+              if mp:
+                  mount_points.append(Path(mp))
+          try:
+              os_root = None
+              for mp in mount_points:
+                  if (mp / "usr/sbin/bluetoothd").is_file():
+                      os_root = mp
+                      break
+              if not os_root:
+                  raise SystemExit(f"usr/sbin/bluetoothd not found under {mount_points}")
+              print(f"Found 21H461 OS root at {os_root}")
+              subprocess.run(
+                  [sys.executable, "device/scripts/inspect-tb371-bluetooth-ios17.py",
+                   "--os-root", str(os_root), "--out", str(out_dir)],
+                  check=True,
+              )
+          finally:
+              for target in (*mount_points, *whole_disks):
+                  subprocess.run(["hdiutil", "detach", "-force", str(target)], check=False)
+              dmg_path.unlink(missing_ok=True)
+          PY
+          ls -lh "$RUNNER_TEMP/bt-inspect"
+
+      - name: Upload 21H461 Bluetooth inspection report
+        uses: actions/upload-artifact@v4
+        with:
+          name: tb371-bt-inspect-21H461
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/bt-inspect/report.json
+            ${{ runner.temp }}/bt-inspect/codesign.json
+            ${{ runner.temp }}/bt-inspect/plists.json
+            ${{ runner.temp }}/bt-inspect/disasm_key_functions.txt
