@@ -83,6 +83,7 @@ extern void tb371fc_adsp_snapshot(char *buf, size_t cap) __attribute__((weak_imp
 extern bool tb371fc_adsp_trigger_start(void) __attribute__((weak_import));
 extern void tb371fc_audio_snapshot(char *buf, size_t cap) __attribute__((weak_import));
 extern void tb371fc_audio_trigger_tone(unsigned ms) __attribute__((weak_import));
+extern void tb371fc_bt_snapshot(char *buf, size_t cap) __attribute__((weak_import));
 
 volatile uint32_t j716f_usb_stage = 0;
 volatile uint32_t j716f_usb_events = 0;
@@ -1062,6 +1063,17 @@ static void handleCommand(TerminalSession &s, const char *raw) {
             s.reply.writeStr("\r\n");
         } else {
             s.reply.writeStr("[usb] AUDIO: unavailable\r\n");
+        }
+    } else if (strEq(raw, "bt") || strEq(raw, "bt.status")) {
+        if (&tb371fc_bt_snapshot) {
+            char bbuf[1024];
+            bbuf[0] = '\0';
+            tb371fc_bt_snapshot(bbuf, sizeof(bbuf));
+            s.reply.writeStr("[usb] ");
+            s.reply.writeStr(bbuf);
+            s.reply.writeStr("\r\n");
+        } else {
+            s.reply.writeStr("[usb] BT: unavailable\r\n");
         }
     } else if (strEq(raw, "pa.dump")) {
         if (&tb371fc_smartpa_dump) {

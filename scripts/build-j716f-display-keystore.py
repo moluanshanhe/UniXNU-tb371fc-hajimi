@@ -748,6 +748,17 @@ def main() -> None:
     audio_adsp_src = audio_dir / 'Tb371fcAdspProbe.cpp'
     audio_pcm_src = audio_dir / 'Tb371fcAudio.cpp'
     audio_service_src = audio_dir / 'ShengAudioService.cpp'
+    bt_dir = ROOT / 'kits/j716f/bluetooth'
+    bt_qca_dir = bt_dir / 'qca'
+    bt_c_srcs = [
+        bt_qca_dir / 'src/qbt_core.c',
+        bt_qca_dir / 'src/qbt_geni.c',
+        bt_qca_dir / 'src/qbt_linux.c',
+        bt_qca_dir / 'src/qbt_transport.c',
+        bt_qca_dir / 'linux/btqca.c',
+        bt_dir / 'Tb371fcBtFirmware.c',
+    ]
+    bt_probe_src = bt_dir / 'Tb371fcBtProbe.cpp'
 
     for src in (
         legacy_src,
@@ -789,6 +800,8 @@ def main() -> None:
         audio_adsp_src,
         audio_pcm_src,
         audio_service_src,
+        *bt_c_srcs,
+        bt_probe_src,
     ):
         require(src.is_file(), f'missing source: {src}')
 
@@ -999,6 +1012,8 @@ def main() -> None:
     audio_adsp_obj = OUT / 'Tb371fcAdspProbe.o'
     audio_pcm_obj = OUT / 'Tb371fcAudio.o'
     audio_service_late = OUT / 'ShengAudioService.late.o'
+    bt_c_objs = [OUT / f'{s.stem}.o' for s in bt_c_srcs]
+    bt_probe_obj = OUT / 'Tb371fcBtProbe.o'
 
     # Optional local-only GMU & SQE firmware embedding (never required for public/CI builds).
     gmu_fw_path: Path | None = None
@@ -1313,6 +1328,25 @@ def main() -> None:
         ['-I', str(audio_dir)],
         allow_warnings=False,
     )
+    bt_c_flags = [
+        '-mgeneral-regs-only',
+        '-Wno-sign-compare',
+        '-I', str(bt_dir),
+        '-I', str(audio_dir),
+        '-I', str(bt_qca_dir / 'include'),
+        '-I', str(bt_qca_dir / 'src'),
+        '-I', str(bt_qca_dir / 'shim'),
+        '-I', str(bt_qca_dir / 'linux'),
+    ]
+    for bc_src, bc_obj in zip(bt_c_srcs, bt_c_objs):
+        compile_c_from_record(bsd_record, record, bc_src, bc_obj, bt_c_flags, allow_warnings=True)
+    compile_cxx_from_record(
+        record,
+        bt_probe_src,
+        bt_probe_obj,
+        ['-I', str(bt_dir), '-I', str(input_dir), '-I', str(bt_qca_dir / 'include')],
+        allow_warnings=False,
+    )
 
     # 7. Archive libNativeLegacyDisplay.late.a and write build-report.json
     archive = OUT / 'libNativeLegacyDisplay.late.a'
@@ -1361,6 +1395,8 @@ def main() -> None:
         audio_pa_obj,
         audio_adsp_obj,
         audio_pcm_obj,
+        *bt_c_objs,
+        bt_probe_obj,
     ]
     run([ar, 'rcs', archive, *members])
 
@@ -1406,6 +1442,8 @@ def main() -> None:
         audio_adsp_src,
         audio_pcm_src,
         audio_service_src,
+        *bt_c_srcs,
+        bt_probe_src,
     ]
     def rel_key(p: Path) -> str:
         return os.path.relpath(p, ROOT)
