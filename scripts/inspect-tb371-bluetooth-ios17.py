@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Deep static inspector for iPadOS 17.7.11 (21H461, arm64) bluetoothd & BlueTool.
 
-Outputs strictly metadata, plist entries, codesign entitlements, symbol/string
-references, HCI descriptor table findings, and targeted disassemblies of the
-type-0 adaptation sites — never copies or exports any Apple binary.
+Pass 2 targets exact version-locked addresses for the non-PAC arm64 type-0 adapter
+(platform factory, vendor init/callbacks, HCI support table & chain next, H4
+transport table & pre-stop, BTControllerModel vtable & initCoreStack setters,
+LeBroadcaster stack-start, and RootKeys). Exports ZERO Apple binaries.
 """
 from __future__ import annotations
 
@@ -11,11 +12,12 @@ import argparse
 import bisect
 import hashlib
 import json
-import plistlib
 import struct
 import subprocess
 import uuid
 from pathlib import Path
+
+EXPECTED_21H461_SHA256 = "3f1e4493ea6a76976625f7af58a8f330c0c90d82d9020b11110b4f3f5b758df4"
 
 
 class MachO64:
@@ -26,80 +28,36 @@ class MachO64:
         if d[:4] != b"\xcf\xfa\xed\xfe":
             raise ValueError(f"{path}: expected thin 64-bit Mach-O")
         _, self.cpu, self.subtype, _, ncmds, sizeofcmds, _, _ = struct.unpack_from("<8I", d, 0)
-        self.load_commands_end = 32 + sizeofcmds
         self.segments: list[dict] = []
         self.sections: list[dict] = []
         self.functions: list[int] = []
-        self.dylibs: list[str] = []
         self.uuid: str | None = None
         starts = None
-        symtab = None
-        indirect = None
         at = 32
         for _ in range(ncmds):
             cmd, size = struct.unpack_from("<II", d, at)
-            if size < 8 or at + size > len(d):
-                raise ValueError("invalid load command")
-            if cmd == 0x19:  # LC_SEGMENT_64
-                name, va, vs, off, fs, maxp, initp, nsects, flags = struct.unpack_from("<16sQQQQIIII", d, at + 8)
-                seg_name = name.rstrip(b"\0").decode("ascii", "replace")
-                self.segments.append(
-                    dict(name=seg_name, vmaddr=va, vmsize=vs, fileoff=off, filesize=fs,
-                         maxprot=maxp, initprot=initp, nsects=nsects)
-                )
+            if cmd == 0x19:
+                name, va, vs, off, fs, maxp, initp, nsects, _ = struct.unpack_from("<16sQQQQIIII", d, at + 8)
+                self.segments.append(dict(name=name.rstrip(b"\0").decode(), vmaddr=va, vmsize=vs, fileoff=off, filesize=fs))
                 for i in range(nsects):
-                    sname, sseg, addr, nbytes, offset, align, reloff, nreloc, sflags, r1, r2, _ = struct.unpack_from(
+                    sname, sseg, addr, nbytes, offset, _, _, _, sflags, r1, r2, _ = struct.unpack_from(
                         "<16s16sQQIIIIIIII", d, at + 72 + i * 80
                     )
                     self.sections.append(
-                        dict(name=sname.rstrip(b"\0").decode("ascii", "replace"),
-                             segment=sseg.rstrip(b"\0").decode("ascii", "replace"),
-                             address=addr, size=nbytes, offset=offset, flags=sflags,
-                             reserved1=r1, reserved2=r2)
+                        dict(name=sname.rstrip(b"\0").decode(), segment=sseg.rstrip(b"\0").decode(),
+                             address=addr, size=nbytes, offset=offset, flags=sflags, reserved1=r1, reserved2=r2)
                     )
-            elif cmd == 0x1B:  # LC_UUID
+            elif cmd == 0x1B:
                 self.uuid = str(uuid.UUID(bytes=d[at + 8 : at + 24])).upper()
-            elif cmd in (0xC, 0x18, 0x80000018, 0x80000022):
-                name_off = struct.unpack_from("<I", d, at + 8)[0]
-                if at + name_off < at + size:
-                    raw_s = d[at + name_off : at + size].split(b"\0", 1)[0]
-                    self.dylibs.append(raw_s.decode("utf-8", "replace"))
-            elif cmd == 0x26:  # LC_FUNCTION_STARTS
+            elif cmd == 0x26:
                 starts = struct.unpack_from("<II", d, at + 8)
-            elif cmd == 2:  # LC_SYMTAB
-                symtab = struct.unpack_from("<4I", d, at + 8)
-            elif cmd == 0xB:  # LC_DYSYMTAB
-                indirect = struct.unpack_from("<II", d, at + 56)
             at += size
-
         self.base = next(s["vmaddr"] for s in self.segments if s["name"] == "__TEXT")
-        self.stubs: dict[str, int] = {}
-        if symtab and indirect:
-            symoff, count, stroff, strsize = symtab
-            inoff, incount = indirect
-            for s in self.sections:
-                if (s["flags"] & 255) != 8 or not s["reserved2"]:
-                    continue
-                for i in range(s["size"] // s["reserved2"]):
-                    idx = s["reserved1"] + i
-                    if idx >= incount:
-                        continue
-                    n = struct.unpack_from("<I", d, inoff + idx * 4)[0]
-                    if n & 0xC0000000 or n >= count:
-                        continue
-                    name_idx = struct.unpack_from("<I", d, symoff + n * 16)[0]
-                    if name_idx >= strsize:
-                        continue
-                    end = d.index(0, stroff + name_idx, stroff + strsize)
-                    self.stubs[d[stroff + name_idx : end].decode("utf-8", "replace")] = (
-                        s["address"] + i * s["reserved2"]
-                    )
         if starts:
             at, end = starts[0], starts[0] + starts[1]
             addr = self.base
             while at < end:
-                delta = 0
-                shift = 0
+                delta = shift = 0
                 while at < end:
                     b = d[at]
                     at += 1
@@ -112,207 +70,124 @@ class MachO64:
                 addr += delta
                 self.functions.append(addr)
 
-    def va_of_off(self, off: int) -> int | None:
-        for s in self.segments:
-            if s["fileoff"] <= off < s["fileoff"] + s["filesize"]:
-                return s["vmaddr"] + (off - s["fileoff"])
-        return None
-
     def off_of_va(self, va: int) -> int | None:
         for s in self.segments:
             if s["vmaddr"] <= va < s["vmaddr"] + s["filesize"]:
                 return s["fileoff"] + (va - s["vmaddr"])
         return None
 
-    def function_bounds(self, va: int) -> tuple[int, int] | None:
+    def va_of_off(self, off: int) -> int | None:
+        for s in self.segments:
+            if s["fileoff"] <= off < s["fileoff"] + s["filesize"]:
+                return s["vmaddr"] + (off - s["fileoff"])
+        return None
+
+    def u32(self, va: int) -> int:
+        o = self.off_of_va(va)
+        return struct.unpack_from("<I", self.data, o)[0] if o is not None else 0
+
+    def u64(self, va: int) -> int:
+        o = self.off_of_va(va)
+        return struct.unpack_from("<Q", self.data, o)[0] if o is not None else 0
+
+    def cstr(self, va: int, maxlen: int = 128) -> str:
+        o = self.off_of_va(va)
+        if o is None:
+            return ""
+        end = self.data.find(b"\0", o, min(len(self.data), o + maxlen))
+        raw = self.data[o : end if end >= 0 else o + maxlen]
+        return raw.decode("utf-8", "replace")
+
+    def fn_bounds(self, va: int) -> tuple[int, int]:
         i = bisect.bisect_right(self.functions, va) - 1
         if i < 0:
-            return None
-        start = self.functions[i]
-        end = self.functions[i + 1] if i + 1 < len(self.functions) else start + 0x1000
-        return (start, end)
+            return (va, va + 0x100)
+        s = self.functions[i]
+        e = self.functions[i + 1] if i + 1 < len(self.functions) else s + 0x1000
+        return (s, e)
 
-    def find_caves(self) -> dict:
-        text_sects = [s for s in self.sections if s["segment"] == "__TEXT" and s["offset"] > 0]
-        first_text_off = min(s["offset"] for s in text_sects)
-        hdr_pad = self.data[self.load_commands_end : first_text_off]
-        hdr_zero = all(b == 0 for b in hdr_pad)
+    def find_branch_callers(self, targets: set[int]) -> dict[int, list[dict]]:
+        res: dict[int, list[dict]] = {t: [] for t in targets}
+        text = next(s for s in self.sections if s["name"] == "__text")
+        code = memoryview(self.data)[text["offset"] : text["offset"] + text["size"]]
+        base = text["address"]
+        for off in range(0, len(code), 4):
+            ins = struct.unpack_from("<I", code, off)[0]
+            op = ins & 0xFC000000
+            if op not in (0x14000000, 0x94000000):
+                continue
+            imm = ins & 0x3FFFFFF
+            if imm & (1 << 25):
+                imm -= 1 << 26
+            pc = base + off
+            tgt = pc + imm * 4
+            if tgt in targets:
+                f0, f1 = self.fn_bounds(pc)
+                res[tgt].append(dict(at=hex(pc), kind="bl" if op == 0x94000000 else "b", fn=[hex(f0), hex(f1)]))
+        return res
 
-        text_seg = next(s for s in self.segments if s["name"] == "__TEXT")
-        last_text_end = max(s["offset"] + s["size"] for s in text_sects)
-        text_tail_off = last_text_end
-        text_tail_len = (text_seg["fileoff"] + text_seg["filesize"]) - last_text_end
-        text_tail_zero = all(b == 0 for b in self.data[text_tail_off : text_tail_off + text_tail_len])
+    def find_adrp_refs(self, targets: set[int]) -> dict[int, list[dict]]:
+        res: dict[int, list[dict]] = {t: [] for t in targets}
+        pages = {t & ~4095 for t in targets}
+        text = next(s for s in self.sections if s["name"] == "__text")
+        code = memoryview(self.data)[text["offset"] : text["offset"] + text["size"]]
+        base = text["address"]
+        n = len(code)
+        for off in range(0, n - 4, 4):
+            ins = struct.unpack_from("<I", code, off)[0]
+            if (ins & 0x9F000000) != 0x90000000:
+                continue
+            imm = ((ins >> 29) & 3) | (((ins >> 5) & 0x7FFFF) << 2)
+            if imm & (1 << 20):
+                imm -= 1 << 21
+            pc = base + off
+            page = (pc & ~4095) + (imm << 12)
+            if page not in pages:
+                continue
+            reg = ins & 31
+            for delta in range(4, min(28, n - off), 4):
+                nxt = struct.unpack_from("<I", code, off + delta)[0]
+                t = None
+                if (nxt & 0xFF000000) == 0x91000000 and ((nxt >> 5) & 31) == reg:
+                    t = page + (((nxt >> 10) & 0xFFF) << (12 if (nxt & (1 << 22)) else 0))
+                elif (nxt & 0xFFC00000) == 0xF9400000 and ((nxt >> 5) & 31) == reg:
+                    t = page + (((nxt >> 10) & 0xFFF) * 8)
+                elif (nxt & 0xFFC00000) == 0xB9400000 and ((nxt >> 5) & 31) == reg:
+                    t = page + (((nxt >> 10) & 0xFFF) * 4)
+                elif (nxt & 0xFFC00000) == 0x39400000 and ((nxt >> 5) & 31) == reg:
+                    t = page + ((nxt >> 10) & 0xFFF)
+                if t in targets:
+                    f0, f1 = self.fn_bounds(pc)
+                    res[t].append(dict(at=hex(pc + delta), fn=[hex(f0), hex(f1)]))
+        return res
 
-        data_seg = next((s for s in self.segments if s["name"] == "__DATA"), None)
-        data_tail = {}
-        if data_seg:
-            data_sects = [s for s in self.sections if s["segment"] == "__DATA"]
-            last_data_va = max(s["address"] + s["size"] for s in data_sects)
-            end_data_va = data_seg["vmaddr"] + data_seg["vmsize"]
-            data_tail = dict(
-                last_section_end=hex(last_data_va),
-                segment_end=hex(end_data_va),
-                free_bytes=end_data_va - last_data_va,
-            )
-
-        return dict(
-            load_commands_end=hex(self.load_commands_end),
-            first_text_section_off=hex(first_text_off),
-            header_padding_bytes=first_text_off - self.load_commands_end,
-            header_padding_all_zero=hdr_zero,
-            text_tail_va=hex(self.base + text_tail_off),
-            text_tail_bytes=text_tail_len,
-            text_tail_all_zero=text_tail_zero,
-            data_tail=data_tail,
-        )
-
-    def find_hci_descriptors(self) -> list[dict]:
-        """Locate the 24-byte HCI command descriptor table (contains 0x0c5b, 0x203b, 0x2041, 0x2042, 0x2043)."""
+    def find_strings_exact_or_sub(self, needles: list[str]) -> dict[str, list[dict]]:
         d = self.data
-        hits = []
-        # Search for 0x203b (LE Read Number of Supported Advertising Sets) followed within ~240 bytes by 0x2041
-        needle = struct.pack("<H", 0x203B)
-        at = 0
-        while (at := d.find(needle, at)) >= 0:
-            # In bluetoothd, descriptor is 24 bytes with opcode at +2, bitmask|byte<<8 at +4
-            if at >= 2 and (at - 2) % 4 == 0:
-                base = at - 2
-                # Check neighbors at +/- 24-byte stride for 0x203x / 0x204x opcodes
-                nearby_ops = {}
-                for k in range(-15, 25):
-                    p = base + k * 24
-                    if 0 <= p and p + 24 <= len(d):
-                        op, bit = struct.unpack_from("<HH", d, p + 2)
-                        if op in (0x0C5B, 0x2035, 0x2036, 0x2037, 0x2038, 0x2039, 0x203A,
-                                  0x203B, 0x203C, 0x203D, 0x2041, 0x2042, 0x2043, 0x2030, 0x2032):
-                            nearby_ops[hex(op)] = dict(delta=k, va=hex(self.va_of_off(p) or 0), bit=hex(bit))
-                if len(nearby_ops) >= 6:
-                    # Walk backward to find start of table (count consecutive entries with plausible opcodes)
-                    start = base
-                    while start >= 24:
-                        prev_op = struct.unpack_from("<H", d, start - 24 + 2)[0]
-                        ogf = prev_op >> 10
-                        if ogf in (1, 2, 3, 4, 5, 6, 8, 0x3F) or prev_op == 0:
-                            start -= 24
-                        else:
-                            break
-                    # Walk forward to count entries
-                    end = base + 24
-                    while end + 24 <= len(d):
-                        nxt_op = struct.unpack_from("<H", d, end + 2)[0]
-                        ogf = nxt_op >> 10
-                        if ogf in (1, 2, 3, 4, 5, 6, 8, 0x3F):
-                            end += 24
-                        else:
-                            break
-                    hits.append(dict(
-                        hit_0x203b_va=hex(self.va_of_off(base) or 0),
-                        approx_start_va=hex(self.va_of_off(start) or 0),
-                        approx_count=(end - start) // 24,
-                        index_0x203b=(base - start) // 24,
-                        nearby=nearby_ops,
-                    ))
-            at += 2
-        return hits
-
-    def inspect_strings_and_refs(self, terms: list[str]) -> tuple[dict, list[dict]]:
-        d = self.data
-        targets: dict[int, list[str]] = {}
-        strings: dict[str, list[str]] = {}
-        for term in terms:
-            raw = term.encode("utf-8") + b"\0"
+        out: dict[str, list[dict]] = {}
+        for nd in needles:
+            raw = nd.encode("utf-8")
             at = 0
-            strings[term] = []
-            while (at := d.find(raw, at)) >= 0:
-                va = self.va_of_off(at)
-                if va is not None:
-                    strings[term].append(hex(va))
-                    targets.setdefault(va, []).append(term)
-                at += len(raw)
-        # Also catch substring matches for key diagnostic patterns
-        sub_terms = [
-            "initCmdReadLe", "initCmdReadSupported", "initCmdReadLocal",
-            "WriteDefaultErroneous", "WriteHostBufferSize", "SetControllerToHostFlowControl",
-            "SupportsMultipleAdvertising", "LeBroadcaster", "RootKey", "THIRD_PARTY",
-            "Invalid chipset", "BCM_4357", "Unknown product", "VirtualMachine",
-            "preStop", "H4BC", "com.apple.uart.sk", "com.apple.BlueTool",
-        ]
-        extra_strings: dict[str, list[dict]] = {}
-        for sub in sub_terms:
-            raw = sub.encode("utf-8")
-            at = 0
-            found = []
-            while (at := d.find(raw, at)) >= 0 and len(found) < 40:
+            hits = []
+            while (at := d.find(raw, at)) >= 0 and len(hits) < 30:
                 s0 = d.rfind(b"\0", max(0, at - 128), at) + 1
                 s1 = d.find(b"\0", at, min(len(d), at + 160))
                 if s1 > s0:
-                    text = d[s0:s1].decode("utf-8", "replace")
+                    txt = d[s0:s1].decode("utf-8", "replace")
                     va = self.va_of_off(s0)
-                    if va is not None and all(32 <= ord(c) < 127 or c in "\r\n\t" for c in text):
-                        found.append(dict(va=hex(va), text=text))
-                        targets.setdefault(va, []).append(f"SUB:{sub}")
+                    if va is not None:
+                        hits.append(dict(va=hex(va), text=txt))
                 at += len(raw)
-            extra_strings[sub] = found
-
-        # Follow __cfstring pointers
-        for s in self.sections:
-            if s["name"] != "__cfstring":
-                continue
-            for at in range(s["offset"], s["offset"] + s["size"] - 31, 32):
-                ptr = struct.unpack_from("<Q", d, at + 16)[0]
-                for cand in (ptr, ptr & 0xFFFFFFFFFF, self.base + (ptr & 0xFFFFFFFF)):
-                    if cand in targets:
-                        va = self.va_of_off(at)
-                        if va is not None:
-                            targets.setdefault(va, []).extend(targets[cand])
-                        break
-
-        refs: list[dict] = []
-        for s in self.sections:
-            if s["name"] != "__text":
-                continue
-            code = memoryview(d)[s["offset"] : s["offset"] + s["size"]]
-            for off in range(0, len(code) - 20, 4):
-                ins = struct.unpack_from("<I", code, off)[0]
-                if (ins & 0x9F000000) != 0x90000000:
-                    continue
-                imm = ((ins >> 29) & 3) | (((ins >> 5) & 0x7FFFF) << 2)
-                if imm & (1 << 20):
-                    imm -= 1 << 21
-                pc = s["address"] + off
-                page = (pc & ~4095) + (imm << 12)
-                reg = ins & 31
-                for delta in range(4, 20, 4):
-                    nxt = struct.unpack_from("<I", code, off + delta)[0]
-                    if (nxt & 0xFF000000) != 0x91000000 or ((nxt >> 5) & 31) != reg:
-                        continue
-                    target = page + (((nxt >> 10) & 0xFFF) << (12 if (nxt & (1 << 22)) else 0))
-                    if target in targets:
-                        fb = self.function_bounds(pc)
-                        refs.append(
-                            dict(
-                                at=hex(pc + delta),
-                                target=hex(target),
-                                terms=sorted(set(targets[target])),
-                                function=[hex(fb[0]), hex(fb[1])] if fb else None,
-                            )
-                        )
-        return dict(exact=strings, substrings=extra_strings), refs
+            out[nd] = hits
+        return out
 
 
-def run_cmd(cmd: list[str]) -> str:
-    p = subprocess.run(cmd, capture_output=True, text=True)
-    return (p.stdout or "") + (p.stderr or "")
-
-
-def disasm_range(binary: Path, start: int, end: int) -> str:
-    # Cap per-function dump at 0x2000 bytes (2048 insns) so output stays compact and readable
-    stop = min(end, start + 0x2000)
-    return run_cmd([
-        "xcrun", "objdump", "-d", "--arch=arm64",
-        f"--start-address={hex(start)}", f"--stop-address={hex(stop)}", str(binary),
-    ])
+def disasm(binary: Path, start: int, end: int, cap: int = 0x2400) -> str:
+    stop = min(end, start + cap)
+    p = subprocess.run(
+        ["xcrun", "objdump", "-d", "--arch=arm64", f"--start-address={hex(start)}", f"--stop-address={hex(stop)}", str(binary)],
+        capture_output=True, text=True,
+    )
+    return p.stdout or p.stderr
 
 
 def main() -> None:
@@ -323,150 +198,172 @@ def main() -> None:
     args.out.mkdir(parents=True, exist_ok=True)
 
     btd = args.os_root / "usr/sbin/bluetoothd"
-    btl = args.os_root / "usr/sbin/BlueTool"
-    if not btd.is_file():
-        raise SystemExit(f"Missing {btd}")
-
     im = MachO64(btd)
-    terms = [
-        "com.apple.uart.sk.bluetooth",
-        "transport-encoding",
-        "transport-speed",
-        "THIRD_PARTY_DONGLE",
-        "Invalid chipset %d",
-        "RunBuiltinScript",
-        "com.apple.BlueTool",
-        "BCM_4357",
-        "SupportsMultipleAdvertising",
-        "initCoreStack",
-        "initCmdReadSupportedCommandsCB",
-        "initCmdReadLeLocalSupportedFeaturesCB",
-        "initCmdReadLeAllLocalSupportedFeaturesCB",
-        "initCmdReadLocalFeaturesCB",
-        "OI_HCICMD_WriteDefaultErroneousDataReporting",
-        "OI_HCICMD_WriteHostBufferSize",
-        "OI_HCICMD_SetControllerToHostFlowControl",
-        "local-mac-address",
-        "mac-address-bluetooth0",
-        "BluetoothRootKeys",
-    ]
-    strings_info, refs = im.inspect_strings_and_refs(terms)
-    caves = im.find_caves()
-    hci_tables = im.find_hci_descriptors()
+    sha = hashlib.sha256(im.data).hexdigest()
+    if sha != EXPECTED_21H461_SHA256:
+        raise SystemExit(f"Unexpected bluetoothd sha256: {sha}")
 
-    # Inspect LaunchDaemons & launchd.plist entries
-    plists: dict[str, object] = {}
-    for rel in (
-        "System/Library/LaunchDaemons/com.apple.bluetoothd.plist",
-        "System/Library/LaunchDaemons/com.apple.BlueTool.plist",
-    ):
-        p = args.os_root / rel
-        if p.is_file():
-            try:
-                plists[rel] = plistlib.loads(p.read_bytes())
-            except Exception as exc:
-                plists[rel] = f"parse error: {exc}"
-    lp = args.os_root / "System/Library/xpc/launchd.plist"
-    if lp.is_file():
-        try:
-            ld = plistlib.loads(lp.read_bytes())
-            ld_hits = {}
-            for section in ("LaunchDaemons", "LaunchAgents"):
-                sub = ld.get(section, {})
-                if isinstance(sub, dict):
-                    for k, v in sub.items():
-                        if "bluetooth" in k.lower() or "bluetool" in k.lower():
-                            ld_hits[f"{section}/{k}"] = v
-            plists["launchd.plist_matches"] = ld_hits
-        except Exception as exc:
-            plists["launchd.plist_error"] = str(exc)
+    # 1. Inspect transport table at 0x1008d5e40 (from FN #08 1001d10ec)
+    transports = []
+    for i in range(16):
+        ptr = im.u64(0x1008D5E40 + i * 8)
+        if not ptr:
+            break
+        # Unstrip chained fixup / high tag bits if any (arm64 non-PAC has low 40 bits or raw VA)
+        va = ptr if (0x100000000 <= ptr < 0x101000000) else (0x100000000 + (ptr & 0xFFFFFFFF))
+        t_type = im.u32(va)
+        name_p = im.u64(va + 8)
+        name_va = name_p if (0x100000000 <= name_p < 0x101000000) else (0x100000000 + (name_p & 0xFFFFFFFF))
+        ext60 = im.u64(va + 0x60)
+        fields = [hex(im.u64(va + k * 8)) for k in range(16)]
+        transports.append(dict(index=i, ptr=hex(ptr), va=hex(va), type=t_type, name=im.cstr(name_va), ext60=hex(ext60), fields=fields))
 
-    def sanitize_plist(obj):
-        if isinstance(obj, bytes):
-            return f"<bytes:{len(obj)}:{obj[:32].hex()}>"
-        if isinstance(obj, dict):
-            return {str(k): sanitize_plist(v) for k, v in obj.items()}
-        if isinstance(obj, (list, tuple)):
-            return [sanitize_plist(x) for x in obj]
-        return obj
+    # 2. Inspect BTControllerModel vtable at 0x1008db430 (and base at 0x1008db... nearby)
+    vtable = []
+    for slot in range(0, 500):
+        raw_p = im.u64(0x1008DB430 + slot * 8)
+        if raw_p == 0:
+            break
+        fn_va = raw_p if (0x100000000 <= raw_p < 0x101000000) else (0x100000000 + (raw_p & 0xFFFFFFFF))
+        if not (0x100005550 <= fn_va < 0x1008CC000):
+            break
+        words = [hex(im.u32(fn_va + k * 4)) for k in range(6)]
+        vtable.append(dict(slot=slot, off=hex(slot * 8), va=hex(fn_va), raw=hex(raw_p), words=words))
 
-    codesign_info = {
-        "bluetoothd_dvvv": run_cmd(["codesign", "-d", "-vvv", str(btd)]),
-        "bluetoothd_entitlements": run_cmd(["codesign", "-d", "--entitlements", ":-", str(btd)]),
-        "BlueTool_exists": btl.is_file(),
-        "BlueTool_dvvv": run_cmd(["codesign", "-d", "-vvv", str(btl)]) if btl.is_file() else "",
-        "BlueTool_entitlements": run_cmd(["codesign", "-d", "--entitlements", ":-", str(btl)]) if btl.is_file() else "",
+    # 3. Search key strings for initCoreStack, LE_GAP_Init, Extended Advertising/Scanning, pre-stop, H4, Broadcaster
+    extra_str = im.find_strings_exact_or_sub([
+        "initCoreStack", "LE_GAP_Init", "ExtendedAdvertising", "ExtendedScanning",
+        "PeriodicAdvertising", "EnhancedConnection", "CodedPHY", "2MPHY",
+        "AdvertisingHandles", "MaxAdvertisingSets", "SetExtendedScan",
+        "PreStop", "HCI_Terminate", "HCI_Reset", "ReadLocalSupportedCommands",
+        "HCI Transport", "OI_HCITRANS", "stackWillStart", "stackDidStart",
+        "LeBroadcaster::", "SupportedCommands", "initCmdReadLocalVersion",
+        "BCM_4357", "THIRD_PARTY_DONGLE", "Invalid chipset", "registerChipset",
+        "Chipset", "ControllerModel", "SupportsExtended",
+    ])
+    str_vas = set()
+    str_labels: dict[int, str] = {}
+    for k, lst in extra_str.items():
+        for h in lst:
+            v = int(h["va"], 16)
+            str_vas.add(v)
+            str_labels[v] = h["text"]
+
+    # 4. Find callers of key functions & adrp refs to key data
+    branch_targets = {
+        0x1002D4680,  # BTControllerModel ctor
+        0x1002D505C,  # BTControllerModel base ctor
+        0x1001E1CDC,  # vendor init
+        0x1001E1F9C,  # vendor callback 1
+        0x1001E205C,  # vendor callback 2
+        0x1001840A0,  # step 0x0C5B
+        0x100181A48,  # ADVANCE
+        0x10023E254,  # CHAIN_FAIL
+        0x100050934,  # SUBMIT
+        0x100301CB4,  # chipset name switch
+        0x1001D104C,  # transport selector
+        0x10015FC40,  # transport-speed
+        0x10015FD98,  # transport-encoding
     }
-    (args.out / "codesign.json").write_text(json.dumps(codesign_info, indent=2) + "\n", encoding="utf-8")
-    (args.out / "plists.json").write_text(json.dumps(sanitize_plist(plists), indent=2) + "\n", encoding="utf-8")
+    callers = im.find_branch_callers(branch_targets)
 
-    # Select interesting functions to disassemble
-    priority_keys = (
-        "THIRD_PARTY_DONGLE", "Invalid chipset", "BCM_4357",
-        "initCmdReadLeLocalSupportedFeaturesCB", "initCmdReadLeAllLocalSupportedFeaturesCB",
-        "initCmdReadSupportedCommandsCB", "initCmdReadLocalFeaturesCB",
-        "WriteDefaultErroneous", "WriteHostBufferSize", "SetControllerToHostFlowControl",
-        "SupportsMultipleAdvertising", "initCoreStack", "com.apple.uart.sk",
-        "transport-encoding", "transport-speed", "RunBuiltinScript", "com.apple.BlueTool",
-        "LeBroadcaster", "RootKey", "VirtualMachine", "Unknown product", "H4BC", "preStop",
+    data_targets = {
+        0x100925DC0,  # HCI descriptor table start
+        0x100927158,  # 0x203b descriptor
+        0x100931830,  # vendor chip id
+        0x100931940,  # vendor ops table
+        0x1008D5E40,  # transport list
+        0x1008DB430,  # BTControllerModel vtable
+        0x1009457B4,  # LE features
+        0x100945804,  # INIT_SUBMIT_FLAG
+        0x100930DE8,  # CHAIN_CONTEXT
+    } | str_vas
+    adrp_refs = im.find_adrp_refs(data_targets)
+
+    # 5. Also scan __text for all ldr x?, [x?, #0x60] near blr / transport close
+    prestop_cands = []
+    text = next(s for s in im.sections if s["name"] == "__text")
+    code = memoryview(im.data)[text["offset"] : text["offset"] + text["size"]]
+    tbase = text["address"]
+    # Also find all functions referencing transport pointer global written by FN #08 (0x1001d104c..0x1001d12fc)
+    # First inspect FN #08 tail!
+
+    # Collect functions to disassemble cleanly
+    to_disasm: list[tuple[str, int, int, int]] = []
+    # Core ranges
+    to_disasm.extend([
+        ("VENDOR_CLUSTER_1e1900_1e2100", 0x1001E1900, 0x1001E2100, 0x1000),
+        ("BCM_VENDOR_INIT_1a5e60", 0x1001A5E60, 0x1001A6120, 0x400),
+        ("ACI_VENDOR_INIT_113c20", 0x100113C20, 0x100113F00, 0x400),
+        ("ADVANCE_1819c0_181be0", 0x1001819C0, 0x100181BE0, 0x400),
+        ("INIT_CHAIN_183e00_184600", 0x100183E00, 0x100184600, 0x1000),
+        ("CHAIN_HELPERS_23e0c0_23e320", 0x10023E0C0, 0x10023E320, 0x400),
+        ("SUBMIT_50800_50b00", 0x100050800, 0x100050B00, 0x400),
+        ("TRANSPORT_FN08_FULL", 0x1001D104C, 0x1001D1400, 0x600),
+        ("MODEL_CTOR_FULL", 0x1002D4680, 0x1002D505C, 0x1200),
+        ("ROOTKEYS_READ_FULL", 0x10062DFD4, 0x10062E91C, 0x1200),
+    ])
+
+    # Add callers of BTControllerModel ctor (0x1002d4680) and base ctor (0x1002d505c) and vendor init (0x1001e1cdc)
+    seen_fns = set()
+    for tgt, tag in (
+        (0x1002D4680, "CALLER_MODEL_CTOR"),
+        (0x1002D505C, "CALLER_BASE_MODEL_CTOR"),
+        (0x1001E1CDC, "CALLER_VENDOR_INIT"),
+        (0x1001E1F9C, "CALLER_VENDOR_CB1"),
+        (0x1001840A0, "CALLER_STEP_0C5B"),
+        (0x1001D104C, "CALLER_TRANSPORT_SEL"),
+    ):
+        for c in callers.get(tgt, [])[:12]:
+            f0, f1 = int(c["fn"][0], 16), int(c["fn"][1], 16)
+            if f0 not in seen_fns:
+                seen_fns.add(f0)
+                to_disasm.append((f"{tag}_{hex(f0)}", f0, f1, 0x1800))
+
+    # Add functions referencing HCI descriptor table (0x100925dc0)
+    for r in adrp_refs.get(0x100925DC0, [])[:10]:
+        f0, f1 = int(r["fn"][0], 16), int(r["fn"][1], 16)
+        if f0 not in seen_fns:
+            seen_fns.add(f0)
+            to_disasm.append((f"REF_HCI_DESC_{hex(f0)}", f0, f1, 0x1000))
+
+    # Add functions referencing key capability / initCoreStack / LeBroadcaster / HCI transport strings
+    cap_keywords = (
+        "initCoreStack", "LE_GAP_Init", "ExtendedAdvertising", "ExtendedScanning",
+        "PeriodicAdvertising", "EnhancedConnection", "CodedPHY", "2MPHY",
+        "AdvertisingHandles", "MaxAdvertisingSets", "SetExtendedScan",
+        "stackWillStart", "stackDidStart", "LeBroadcaster::", "SupportedCommands",
+        "HCI_Terminate", "PreStop", "SupportsExtended",
     )
-    fn_map: dict[tuple[int, int], set[str]] = {}
-    for r in refs:
-        fb = r.get("function")
-        if not fb:
-            continue
-        if any(pk in t for t in r["terms"] for pk in priority_keys):
-            key = (int(fb[0], 16), int(fb[1], 16))
-            fn_map.setdefault(key, set()).update(r["terms"])
+    for sv, txt in str_labels.items():
+        if any(k in txt for k in cap_keywords):
+            for r in adrp_refs.get(sv, [])[:4]:
+                f0, f1 = int(r["fn"][0], 16), int(r["fn"][1], 16)
+                if f0 not in seen_fns:
+                    seen_fns.add(f0)
+                    to_disasm.append((f"STR_{txt[:40]}_{hex(f0)}", f0, f1, 0x1800))
 
-    disasm_chunks: list[str] = []
-    # Sort and cap at 90 unique functions so artifact is thorough yet fast
-    for idx, ((f0, f1), tags) in enumerate(sorted(fn_map.items())[:90]):
-        disasm_chunks.append(
-            f"\n==================== FN #{idx:02d} {hex(f0)}..{hex(f1)} (size={hex(f1 - f0)}) tags={sorted(tags)} ====================\n"
-        )
-        disasm_chunks.append(disasm_range(btd, f0, f1))
+    disasm_out = []
+    for label, s, e, cap in to_disasm[:110]:
+        disasm_out.append(f"\n==================== {label} {hex(s)}..{hex(e)} ====================\n")
+        disasm_out.append(disasm(btd, s, e, cap))
+    (args.out / "disasm_pass2.txt").write_text("".join(disasm_out), encoding="utf-8")
 
-    (args.out / "disasm_key_functions.txt").write_text("".join(disasm_chunks), encoding="utf-8")
-
-    # Also dump BlueTool inspection if present
-    bluetool_summary = {}
-    if btl.is_file():
-        bim = MachO64(btl)
-        bluetool_summary = dict(
-            sha256=hashlib.sha256(bim.data).hexdigest(),
-            uuid=bim.uuid,
-            cpu=bim.cpu,
-            subtype=hex(bim.subtype),
-            size=len(bim.data),
-        )
-
-    report = dict(
-        bluetoothd=dict(
-            sha256=hashlib.sha256(im.data).hexdigest(),
-            uuid=im.uuid,
-            cpu=im.cpu,
-            subtype=hex(im.subtype),
-            size=len(im.data),
-            function_count=len(im.functions),
-            segments=im.segments,
-            caves=caves,
-            dylibs=im.dylibs,
-            hci_descriptor_tables=hci_tables,
-            strings=strings_info,
-            reference_count=len(refs),
-            references=refs,
-            key_stubs={k: hex(v) for k, v in sorted(im.stubs.items())
-                       if any(w in k.lower() for w in ("bzero", "memset", "memcpy", "xpc", "sysctl", "ctl", "socket"))},
-        ),
-        bluetool=bluetool_summary,
-        disassembled_functions=len(fn_map),
+    # Save structured summary
+    summary = dict(
+        sha256=sha,
+        uuid=im.uuid,
+        transports=transports,
+        vtable_count=len(vtable),
+        vtable=vtable,
+        callers={hex(k): v for k, v in callers.items()},
+        data_refs={hex(k): v for k, v in adrp_refs.items() if k < 0x100950000 and k not in str_vas},
+        extra_strings=extra_str,
+        string_refs={f"{hex(k)}:{str_labels[k]}": adrp_refs[k] for k in sorted(str_vas) if adrp_refs.get(k)},
+        disassembled_blocks=min(len(to_disasm), 110),
     )
-    (args.out / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"Inspected 21H461 bluetoothd: sha256={report['bluetoothd']['sha256']} uuid={im.uuid} "
-          f"cpu={im.cpu} subtype={hex(im.subtype)} funcs={len(im.functions)} refs={len(refs)} "
-          f"disassembled={min(len(fn_map), 90)} hci_tables={len(hci_tables)}")
-    print("Caves:", json.dumps(caves, indent=2))
+    (args.out / "pass2.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(f"Pass 2 done: transports={len(transports)} vtable={len(vtable)} disasm_blocks={min(len(to_disasm), 110)}")
 
 
 if __name__ == "__main__":
