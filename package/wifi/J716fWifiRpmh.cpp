@@ -94,3 +94,11 @@ extern "C" int tb371_rpmh_write(const char *name, uint32_t word, uint32_t value)
     __atomic_store_n(&gBusy, false, __ATOMIC_RELEASE);
     return rc;
 }
+
+extern "C" int tb371_rpmh_send_active(const uint32_t *addrs, const uint32_t *vals, unsigned count) {
+    if (!addrs || !vals || !count || count > 4u) return -22;
+    while (__atomic_exchange_n(&gBusy, true, __ATOMIC_ACQUIRE)) IOSleep(1);
+    const int rc = ensureMapped() ? sendActive(addrs, vals, count) : -200;
+    __atomic_store_n(&gBusy, false, __ATOMIC_RELEASE);
+    return rc;
+}

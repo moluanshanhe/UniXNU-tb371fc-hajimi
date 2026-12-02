@@ -24,6 +24,7 @@ static void test_smartpa_board_constants(void)
     /* Verify all 4 speaker slots have unique I2C addresses, reset GPIOs, and 0..3 TDM slots. */
     for (unsigned i = 0; i < TB371FC_PA_COUNT; ++i) {
         assert(kTb371fcPaSlots[i].tdm_slot == i);
+        assert((kTb371fcPaSlots[i].tdm_cfg3 & 0x000fu) == i);
         assert((kTb371fcPaSlots[i].tdm_cfg4 >> 12) == i);
         for (unsigned j = i + 1; j < TB371FC_PA_COUNT; ++j) {
             assert(kTb371fcPaSlots[i].addr != kTb371fcPaSlots[j].addr);
@@ -39,23 +40,38 @@ static void test_smartpa_board_constants(void)
     assert(tb371fc_pa_spec_ops(TFA9894_REV_N2A2, &ops) > 0u && ops == kTfa9894SpecN2);
     assert(tb371fc_pa_spec_ops(0x0974u, &ops) == 0u);
 
-    /* Verify bypass play table powers on (PWDN=0), disables DSP (CFE=0), enables amp + bypass, and unmutes. */
-    int saw_sys0 = 0, saw_mute = 0;
+    /* Verify bypass power-on sets MANSCONF=1 BEFORE clearing PWDN=0 (with CFE=0, AMPE=1, DCA=1, AMPC=0),
+     * and bypass play sets SBSL=1 and unmutes (CFSM=0). */
+    int saw_mansconf = 0, saw_sys0_on = 0, saw_sbsl = 0, saw_mute = 0;
+    for (size_t i = 0; i < sizeof(kTfa9894BypassPowerOn) / sizeof(kTfa9894BypassPowerOn[0]); ++i) {
+        if (kTfa9894BypassPowerOn[i].reg == TFA9894_REG_SYS_CTRL1) {
+            assert((kTfa9894BypassPowerOn[i].mask & 0x0007u) == 0x0007u);
+            assert((kTfa9894BypassPowerOn[i].val & 0x0007u) == 0x0004u); /* AMPINSEL=0, MANSCONF=1 */
+            saw_mansconf = 1;
+        }
+        if (kTfa9894BypassPowerOn[i].reg == TFA9894_REG_SYS_CTRL0) {
+            assert(saw_mansconf); /* MANSCONF=1 must precede PWDN=0 */
+            assert((kTfa9894BypassPowerOn[i].mask & 0x207du) == 0x207du);
+            assert((kTfa9894BypassPowerOn[i].val & 0x0001u) == 0u);     /* PWDN=0 */
+            assert((kTfa9894BypassPowerOn[i].val & 0x0004u) == 0u);     /* CFE=0 (DSP bypass) */
+            assert((kTfa9894BypassPowerOn[i].val & 0x0018u) == 0x0018u);/* AMPE=1, DCA=1 */
+            assert((kTfa9894BypassPowerOn[i].val & 0x0060u) == 0u);     /* SBSL=0, AMPC=0 */
+            assert((kTfa9894BypassPowerOn[i].val & 0x2000u) == 0x2000u);/* HPFBYP=1 */
+            saw_sys0_on = 1;
+        }
+    }
     for (size_t i = 0; i < sizeof(kTfa9894BypassPlay) / sizeof(kTfa9894BypassPlay[0]); ++i) {
         if (kTfa9894BypassPlay[i].reg == TFA9894_REG_SYS_CTRL0) {
-            assert((kTfa9894BypassPlay[i].mask & 0x201du) == 0x201du);
-            assert((kTfa9894BypassPlay[i].val & 0x0001u) == 0u);     /* PWDN=0 */
-            assert((kTfa9894BypassPlay[i].val & 0x0004u) == 0u);     /* CFE=0 (DSP bypass) */
-            assert((kTfa9894BypassPlay[i].val & 0x0018u) == 0x0018u);/* AMPE=1, DCA=1 */
-            assert((kTfa9894BypassPlay[i].val & 0x2000u) == 0x2000u);/* BYP=1 */
-            saw_sys0 = 1;
+            assert((kTfa9894BypassPlay[i].mask & 0x0020u) == 0x0020u);
+            assert((kTfa9894BypassPlay[i].val & 0x0020u) == 0x0020u);   /* SBSL=1 (operating) */
+            saw_sbsl = 1;
         }
         if (kTfa9894BypassPlay[i].reg == TFA9894_REG_AUDIO_MUTE) {
             assert(kTfa9894BypassPlay[i].mask == 0x0008u && kTfa9894BypassPlay[i].val == 0u);
             saw_mute = 1;
         }
     }
-    assert(saw_sys0 && saw_mute);
+    assert(saw_mansconf && saw_sys0_on && saw_sbsl && saw_mute);
 }
 
 static void test_apr_packets(void)
@@ -69,7 +85,7 @@ static void test_apr_packets(void)
     assert(apr_decode(pkt, n, &m) == AprOk);
     assert(m.dest_svc == AprSvcAfe && m.opcode == APR_OP_AFE_SVC_SET_PARAM);
 
-    const AprTdmCfg tdm = {4u, 48000u, 16u, AFE_LINEAR_PCM_DATA, AFE_PORT_TDM_SHORT_SYNC_SLOT_MODE,
+    const AprTdmCfg tdm = {4u, 48000u, 16u, AFE_LINEAR_PCM_DATA, AFE_PORT_TDM_SHORT_SYNC_BIT_MODE,
                            AFE_PORT_TDM_SYNC_SRC_INTERNAL, 4u, 0u, 1u, 1u, 32u, 0xfu};
     n = apr_afe_tdm_config(pkt, sizeof(pkt), 7u, AFE_PORT_ID_PRIMARY_TDM_RX, &tdm);
     assert(n > APR_HEADER_BYTES && apr_decode(pkt, n, &m) == AprOk);
@@ -84,6 +100,20 @@ static void test_apr_packets(void)
     const uint32_t tok = apr_asm_token(1u, ASM_STREAM_ID_1, 3u, ASM_TOKEN_DIR_OUT);
     assert(apr_asm_token_buf_index(tok) == 3u);
     assert(apr_asm_token_stream(tok) == ASM_STREAM_ID_1);
+
+    /* Verify 16-byte ASM_DATA_EVENT_WRITE_DONE_V2 reads status at offset +12 (not buf_addr_msw at +4). */
+    const uint8_t done_payload[16] = {
+        0x00, 0x00, 0x00, 0xc8, /* buf_addr_lsw = 0xc8000000 */
+        0x01, 0x00, 0x00, 0x00, /* buf_addr_msw = 1 (SID tag) */
+        0x98, 0x5a, 0xa7, 0xb0, /* mem_map_handle */
+        0x00, 0x00, 0x00, 0x00, /* status = 0 (ADSP_EOK) */
+    };
+    n = apr_encode(pkt, sizeof(pkt), AprSvcAsm, 0x0101u, tok, APR_OP_ASM_WRITE_DONE_V2, done_payload, sizeof(done_payload));
+    assert(n == APR_HEADER_BYTES + 16u && apr_decode(pkt, n, &m) == AprOk);
+    uint8_t idx = 0xffu;
+    uint32_t st = 0xdeadbeefu;
+    assert(apr_asm_write_done(&m, &idx, &st) == 0);
+    assert(idx == 3u && st == 0u);
 
     n = apr_asm_set_volume(pkt, sizeof(pkt), 9u, 1u, ASM_STREAM_ID_1, ASM_Q13_UNITY);
     assert(n > APR_HEADER_BYTES && apr_decode(pkt, n, &m) == AprOk);

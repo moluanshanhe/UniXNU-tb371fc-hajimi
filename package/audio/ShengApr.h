@@ -85,6 +85,8 @@ enum {AprSvcAdspCore = 3, AprSvcAfe = 4, AprSvcAsm = 7, AprSvcAdm = 8};
 #define AFE_API_VERSION_TDM_CONFIG 1u
 #define AFE_CLK_API_VERSION 1u                       /* AFE_API_VERSION_CLOCK_SET (asoc/msm-dai-q6-v2.c:42) */
 #define AFE_LINEAR_PCM_DATA 0x0000u
+#define AFE_PORT_TDM_SHORT_SYNC_BIT_MODE 0u
+#define AFE_PORT_TDM_LONG_SYNC_MODE 1u
 #define AFE_PORT_TDM_SHORT_SYNC_SLOT_MODE 2u
 #define AFE_PORT_TDM_SYNC_SRC_INTERNAL 1u
 #define AFE_CLK_ATTR_INVERT_COUPLE_NO 0x4u           /* Q6AFE_LPASS_CLK_ATTRIBUTE_INVERT_COUPLE_NO */

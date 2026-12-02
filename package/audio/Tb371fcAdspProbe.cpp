@@ -36,6 +36,7 @@ void tb371fc_adsp_fw_close(void *handle);
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" int tb371_rpmh_send_active(const uint32_t *addrs, const uint32_t *vals, unsigned count) __attribute__((weak_import));
 extern "C" {
 volatile int32_t native_adsp_stats[16];
 char native_adsp_text[96];
@@ -58,9 +59,9 @@ constexpr uint64_t kAdspBase = 0x8a100000ULL, kAdspSize = 0x1d00000ULL;
 constexpr uint32_t kPasAdsp = 1u, kRemotePid = 2u;
 constexpr uint32_t kItemIn = 443u, kItemOut = 429u, kItemCrash = 423u;
 constexpr uint32_t kItemGlinkDesc = 478u, kItemGlinkTx = 479u, kItemGlinkRx = 480u, kGlinkFifo = 0x4000u;
-constexpr uint32_t kSpiIpcc = 229u, kSpiRsc = 5u;
+constexpr uint32_t kSpiIpcc = 229u;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
-constexpr uint32_t kEvSmp2p = 1u, kEvGlink = 2u, kEvAop = 4u, kEvRsc = 8u, kEvSend = 16u;
+constexpr uint32_t kEvSmp2p = 1u, kEvGlink = 2u, kEvAop = 4u, kEvSend = 16u;
 constexpr unsigned kClients = 4u, kQueue = 8u;
 
 struct Window {
@@ -119,10 +120,10 @@ void wcCopy(volatile uint8_t *dst, const uint8_t *src, size_t bytes) {
 void fail(int step, int error) {
     native_adsp_stats[1] = error;
     native_adsp_stats[0] = -step;
-    kprintf("[adsp] fail stage=%d err=%d scm=%d/%d\n", step, error, native_adsp_stats[13], native_adsp_stats[14]);
+    IOLog("[adsp] fail stage=%d err=%d scm=%d/%d\n", step, error, native_adsp_stats[13], native_adsp_stats[14]);
 }
 void stage(int value) {
-    if (native_adsp_stats[0] != value) kprintf("[adsp] stage=%d\n", value);
+    if (native_adsp_stats[0] != value) IOLog("[adsp] stage=%d\n", value);
     native_adsp_stats[0] = value;
 }
 void note(const char *prefix, const char *text) {
@@ -148,8 +149,10 @@ QcomQmp gQmp;
 QcomGlink gGlink;
 bool gGlinkStarted;
 QcomRscLayout gLayout;
-uint32_t gRscIrqBits;
-volatile uint32_t gPending, gRscDone;
+volatile uint32_t gPending;
+volatile uint32_t gStartRequested;
+volatile uint32_t gStartBegun;
+bool gTracePauses;
 
 struct Message {
     uint32_t length;
@@ -191,15 +194,6 @@ void ipccIrq(void *) {
     }
     native_adsp_stats[2] = native_adsp_stats[2] + 1;
     if (bits) wake(bits);
-}
-
-void rscIrq(void *) {
-    const uint32_t status = rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits;
-    if (!status) return;
-    wr(gRsc, kRscTcs + gLayout.irq_clear, status);
-    __atomic_fetch_or(&gRscDone, status, __ATOMIC_RELEASE);
-    native_adsp_stats[15] = native_adsp_stats[15] + (1 << 16);
-    wake(kEvRsc);
 }
 
 uint32_t waitEvents(uint32_t ms) {
@@ -258,7 +252,7 @@ void readCrashReason() {
     text[n] = 0;
     if (n) {
         note("crash: ", text);
-        kprintf("[adsp] crash: %s\n", text);
+        IOLog("[adsp] crash: %s\n", text);
     }
 }
 
@@ -288,7 +282,7 @@ void survey() {
                            (rd(gAoss, 0x2c) == up) << 11;
     native_adsp_stats[6] = (int32_t)rd(gRsc, 0);
     readCrashReason();
-    kprintf("[adsp] survey items=0x%x slave=%d aoss=0x%x rsc=0x%x\n",
+    IOLog("[adsp] survey items=0x%x slave=%d aoss=0x%x rsc=0x%x\n",
             native_adsp_stats[4], native_adsp_stats[3], native_adsp_stats[5], native_adsp_stats[6]);
 }
 
@@ -306,29 +300,35 @@ bool readCmdDb(uint8_t *copy) {
 }
 
 QcomRpmhResource gLcx, gLmx;
-int gTcs = -1;
 
-// Active TCS 1 (Wi-Fi/USB/Touch use TCS 0, so zero collision).
+// Serialize RPMh active TCS 1 votes with Wi-Fi (J716fWifiRpmh.cpp) using pure polling — NEVER
+// attach GIC SPI 5 here, because Wi-Fi/USB/Touch poll TCS 0/1 and an unhandled level-triggered
+// SPI 5 bit causes an immediate IRQ storm on CPU0!
 int vote(uint32_t lcx, uint32_t lmx) {
-    if (gTcs < 0) {
-        gTcs = 1;
-        gRscIrqBits = 1u << gTcs;
-        wr(gRsc, kRscTcs + 0, rd(gRsc, kRscTcs + 0) | gRscIrqBits);
-    }
     const uint32_t addresses[2] = {gLcx.address, gLmx.address}, values[2] = {lcx, lmx};
-    QcomRpmhWrite writes[16];
-    const unsigned n = qcom_rpmh_active_request(&gLayout, (unsigned)gTcs, addresses, values, 2, writes, 16);
-    if (!n) return -22;
-    __atomic_store_n(&gRscDone, 0u, __ATOMIC_RELEASE);
-    for (unsigned i = 0; i < n; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
-    uint64_t deadline;
-    clock_interval_to_deadline(100, kMillisecondScale, &deadline);
-    while (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) && mach_absolute_time() < deadline)
-        service(waitEvents(20));
-    bool done = (__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & gRscIrqBits) != 0;
-    if (!done && (rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits)) done = true;
-    const unsigned m = qcom_rpmh_finish(&gLayout, (unsigned)gTcs, writes, 16);
-    for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
+    bool done = false;
+    if (&tb371_rpmh_send_active) {
+        done = (tb371_rpmh_send_active(addresses, values, 2u) == 0);
+    } else {
+        constexpr unsigned kTcs = 1u;
+        const uint32_t bit = 1u << kTcs;
+        QcomRpmhWrite writes[16], fin[8];
+        wr(gRsc, kRscTcs + 0u, rd(gRsc, kRscTcs + 0u) | bit);
+        const unsigned preFn = qcom_rpmh_finish(&gLayout, kTcs, fin, 8u);
+        for (unsigned i = 0; i < preFn; ++i) wr(gRsc, kRscTcs + fin[i].offset, fin[i].value);
+        const unsigned n = qcom_rpmh_active_request(&gLayout, kTcs, addresses, values, 2u, writes, 16u);
+        if (!n) return -22;
+        for (unsigned i = 0; i < n; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
+        for (unsigned i = 0; i < 10000u; ++i) {
+            if (rd(gRsc, kRscTcs + gLayout.irq_status) & bit) {
+                done = true;
+                break;
+            }
+            IODelay(5);
+        }
+        const unsigned m = qcom_rpmh_finish(&gLayout, kTcs, fin, 8u);
+        for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + fin[i].offset, fin[i].value);
+    }
     native_adsp_stats[15] = (native_adsp_stats[15] & ~0xffff) | (int32_t)(lcx | (lmx << 8) | (done ? 0u : (1u << 15)));
     return 0;
 }
@@ -412,11 +412,19 @@ int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     if (qcom_mdt_metadata(&image.mdt, fileRead, image.file, va, bytes)) return -5;
     cleanToPoc(va, bytes);
     const uint64_t phys = image.meta->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+    IOLog("[adsp] auth meta bytes=%llu pa=0x%llx reloc=%d span=0x%llx\n",
+          (unsigned long long)bytes, (unsigned long long)phys, image.mdt.relocatable,
+          (unsigned long long)qcom_mdt_span(&image.mdt));
+    if (gTracePauses) IOSleep(200);
     if (!scmOk(scm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), pas, phys, 0)))
         return -1;
+    IOLog("[adsp] init_image ok\n");
+    if (gTracePauses) IOSleep(200);
     if (image.mdt.relocatable &&
         !scmOk(scm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0), pas, base, qcom_mdt_span(&image.mdt))))
         return -2;
+    IOLog("[adsp] mem_setup ok\n");
+    if (gTracePauses) IOSleep(200);
     return 0;
 }
 
@@ -532,7 +540,7 @@ void serviceGlink() {
         static char shown[sizeof(gGlink.unknown_names)];
         if (strcmp(shown, gGlink.unknown_names)) {
             strlcpy(shown, gGlink.unknown_names, sizeof(shown));
-            kprintf("[adsp] open %s\n", shown);
+            IOLog("[adsp] open %s\n", shown);
         }
     }
     if (gGlink.version_agreed && native_adsp_stats[0] >= StReady && native_adsp_stats[0] < StGlink) stage(StGlink);
@@ -636,6 +644,12 @@ void pumpSends() {
 
 bool attachIrqs() {
     if (!armcpu_spi_attach) return false;
+    // Drain any stale IPCC signals before enabling GIC SPI 229.
+    for (unsigned n = 0; n < 32u; ++n) {
+        const uint32_t id = rd(gIpcc, QCOM_IPCC_RECV_ID);
+        if (id == QCOM_IPCC_NONE) break;
+        wr(gIpcc, QCOM_IPCC_RECV_CLEAR, id);
+    }
     int rc = 0;
     for (unsigned tries = 0;; ++tries) {
         rc = armcpu_spi_attach(32u + kSpiIpcc, false, ipccIrq, nullptr, nullptr, nullptr);
@@ -646,8 +660,6 @@ bool attachIrqs() {
         fail(StDoorbells, rc);
         return false;
     }
-    if (armcpu_spi_attach(32u + kSpiRsc, false, rscIrq, nullptr, nullptr, nullptr))
-        native_adsp_stats[15] = native_adsp_stats[15] | (0x80 << 16);
     const uint32_t enable[3] = {
         qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P),
         qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP),
@@ -684,12 +696,18 @@ int openFirmware(Image &adsp, char *path, size_t size, const char *chosen) {
 
 void shutdownDsp() { (void)scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasAdsp, 0, 0); }
 
+void traceStep(const char *what) {
+    IOLog("[adsp] -> %s\n", what);
+    if (gTracePauses) IOSleep(200);
+}
+
 bool start() {
     char dir[80] = "";
     const bool chosen = (PE_parse_boot_argn("tb371-adsp-fw", dir, sizeof(dir)) && dir[0]) ||
                         (PE_parse_boot_argn("sheng-adsp-fw", dir, sizeof(dir)) && dir[0]);
     char path[112];
     Image &adsp = gAdspImage;
+    traceStep("openFirmware");
     int rc = openFirmware(adsp, path, sizeof(path), chosen ? dir : nullptr);
     if (rc) {
         note("fw: ", path);
@@ -697,7 +715,7 @@ bool start() {
         return false;
     }
     native_adsp_stats[7] = (int32_t)(adsp.size >> 10);
-    kprintf("[adsp] fw %s size=%dK\n", path, native_adsp_stats[7]);
+    IOLog("[adsp] fw %s size=%dK\n", path, native_adsp_stats[7]);
     stage(StFirmware);
     if (native_adsp_stats[3] > 0) {
         fail(StFirmware, -114);
@@ -705,6 +723,7 @@ bool start() {
         return false;
     }
 
+    traceStep("allocSmp2p");
     if ((rc = allocItem(kItemOut, QCOM_SMP2P_ITEM_BYTES))) {
         fail(StSmp2p, rc);
         release(adsp);
@@ -713,6 +732,7 @@ bool start() {
     qcom_smp2p_init_out(&gP2p, reinterpret_cast<volatile uint32_t *>(item(kItemOut, nullptr)), 0, kRemotePid);
     gStopEntry = qcom_smp2p_add_entry(&gP2p, "master-kernel");
     stage(StSmp2p);
+    traceStep("attachIrqs");
     if (!attachIrqs()) {
         release(adsp);
         return false;
@@ -720,6 +740,7 @@ bool start() {
     kickSmp2p();
     stage(StDoorbells);
 
+    traceStep("qmpHandshake");
     qcom_qmp_init(&gQmp, reinterpret_cast<volatile uint32_t *>(gAoss.va), 0x400, kickAop, nullptr);
     for (int phase = 0; phase < 4 && qcom_qmp_step(&gQmp) > 0 && gQmp.state != QcomQmpOpen; ++phase)
         (void)waitUntil(1000, [] { return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0; });
@@ -729,6 +750,7 @@ bool start() {
         release(adsp);
         return false;
     }
+    traceStep("qmpLoadState");
     qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: adsp, val: on}");
     if (!waitUntil(1000, [] { return qcom_qmp_step(&gQmp) == QcomQmpOpen; })) {
         qcom_qmp_abandon(&gQmp);
@@ -738,6 +760,7 @@ bool start() {
     }
     stage(StLoadState);
 
+    traceStep("rpmhVote");
     struct CmdDbCopy {
         uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
         ~CmdDbCopy() {
@@ -760,13 +783,22 @@ bool start() {
     }
     stage(StRails);
 
-    if ((rc = authenticateHeader(adsp, kPasAdsp, kAdspBase)) || (rc = loadSegments(adsp, kAdspBase, kAdspSize))) {
+    traceStep("authHeader");
+    if ((rc = authenticateHeader(adsp, kPasAdsp, kAdspBase))) {
+        fail(StLoaded, rc);
+        vote(0, 0);
+        release(adsp);
+        return false;
+    }
+    traceStep("loadSegments");
+    if ((rc = loadSegments(adsp, kAdspBase, kAdspSize))) {
         fail(StLoaded, rc);
         vote(0, 0);
         release(adsp);
         return false;
     }
     stage(StLoaded);
+    traceStep("authAndReset");
     const uint64_t began = mach_absolute_time();
     if (!scmOk(scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasAdsp, 0, 0))) {
         fail(StStarted, -3);
@@ -775,6 +807,7 @@ bool start() {
         return false;
     }
     stage(StStarted);
+    traceStep("waitReady");
     const bool ready = waitUntil(5000, [] { return (gSlave & (kReady | kFatal)) != 0; });
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
@@ -787,7 +820,7 @@ bool start() {
         if (!gHandedOver) vote(0, 0);
         return false;
     }
-    kprintf("[adsp] ready in %d ms (slave=0x%x)\n", native_adsp_stats[8], gSlave);
+    IOLog("[adsp] ready in %d ms (slave=0x%x)\n", native_adsp_stats[8], gSlave);
     stage(StReady);
     return true;
 }
@@ -824,7 +857,19 @@ void adspThread(void *, wait_result_t) {
     stage(StMapped);
     survey();
     stage(StSurveyed);
-    if (mode < 2u || !start() || !startGlink()) return;
+    if (mode < 2u) {
+        gTracePauses = true;
+        while (!__atomic_load_n(&gStartRequested, __ATOMIC_ACQUIRE)) {
+            IOSleep(50);
+        }
+        sheng_qrtr_start();
+    } else if (mode >= 3u) {
+        gTracePauses = true;
+    }
+    __atomic_store_n(&gStartBegun, 1u, __ATOMIC_RELEASE);
+    if (!start()) return;
+    traceStep("startGlink");
+    if (!startGlink()) return;
     for (;;) {
         bool pending = false;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
@@ -832,6 +877,12 @@ void adspThread(void *, wait_result_t) {
     }
 }
 }  // namespace
+
+extern "C" bool tb371fc_adsp_trigger_start(void) {
+    if (native_adsp_stats[0] != StSurveyed) return false;
+    if (__atomic_exchange_n(&gStartRequested, 1u, __ATOMIC_ACQ_REL)) return false;
+    return true;
+}
 
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *name, uint32_t intent_size, uint32_t intent_count,
                                                 int initiator, const ShengAdspClient *client, void *context) {

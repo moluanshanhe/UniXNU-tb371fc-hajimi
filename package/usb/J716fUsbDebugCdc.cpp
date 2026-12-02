@@ -77,7 +77,10 @@ extern void j716f_wifi_snapshot(char *buf, size_t cap) __attribute__((weak_impor
 extern void j716f_wifi_log(char *buf, size_t cap) __attribute__((weak_import));
 extern volatile uint32_t tb371_wifi_stats[28] __attribute__((weak_import));
 extern void tb371fc_smartpa_snapshot(char *buf, size_t cap) __attribute__((weak_import));
+extern void tb371fc_smartpa_dump(char *buf, size_t cap) __attribute__((weak_import));
+extern bool tb371fc_smartpa_rw(uint8_t addr, uint8_t reg, bool write, uint16_t val, uint16_t *out) __attribute__((weak_import));
 extern void tb371fc_adsp_snapshot(char *buf, size_t cap) __attribute__((weak_import));
+extern bool tb371fc_adsp_trigger_start(void) __attribute__((weak_import));
 extern void tb371fc_audio_snapshot(char *buf, size_t cap) __attribute__((weak_import));
 extern void tb371fc_audio_trigger_tone(unsigned ms) __attribute__((weak_import));
 
@@ -860,8 +863,9 @@ static void handleCommand(TerminalSession &s, const char *raw) {
             s.reply.writeStr(buf);
         }
     } else if (strEq(raw, "bootargs")) {
-        snprintf(buf, sizeof(buf), "[usb] bootargs=%s\r\n", PE_boot_args());
-        s.reply.writeStr(buf);
+        s.reply.writeStr("[usb] bootargs=");
+        s.reply.writeStr(PE_boot_args());
+        s.reply.writeStr("\r\n");
     } else if (strEq(raw, "display")) {
         PE_Video v = {};
         (void)PE_current_console(&v);
@@ -1031,6 +1035,13 @@ static void handleCommand(TerminalSession &s, const char *raw) {
         } else {
             s.reply.writeStr("[usb] ADSP: unavailable\r\n");
         }
+    } else if (strEq(raw, "adsp.start")) {
+        if (&tb371fc_adsp_trigger_start) {
+            const bool ok = tb371fc_adsp_trigger_start();
+            s.reply.writeStr(ok ? "[usb] ADSP: start triggered\r\n" : "[usb] ADSP: already started or not surveyed\r\n");
+        } else {
+            s.reply.writeStr("[usb] ADSP: start unavailable\r\n");
+        }
     } else if (strEq(raw, "audio") || strEq(raw, "audio.status")) {
         if (&tb371fc_smartpa_snapshot) {
             char pbuf[512];
@@ -1051,6 +1062,50 @@ static void handleCommand(TerminalSession &s, const char *raw) {
             s.reply.writeStr("\r\n");
         } else {
             s.reply.writeStr("[usb] AUDIO: unavailable\r\n");
+        }
+    } else if (strEq(raw, "pa.dump")) {
+        if (&tb371fc_smartpa_dump) {
+            char dbuf[2048];
+            dbuf[0] = '\0';
+            tb371fc_smartpa_dump(dbuf, sizeof(dbuf));
+            s.reply.writeStr(dbuf);
+        } else {
+            s.reply.writeStr("[usb] PA: dump unavailable\r\n");
+        }
+    } else if (strStarts(raw, "pa.rw ")) {
+        auto parseHex = [](const char *&p, bool *ok) -> uint32_t {
+            while (*p == ' ' || *p == '\t') ++p;
+            if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+            uint32_t v = 0;
+            bool any = false;
+            while (*p) {
+                char c = *p;
+                uint32_t d = 0;
+                if (c >= '0' && c <= '9') d = static_cast<uint32_t>(c - '0');
+                else if (c >= 'a' && c <= 'f') d = static_cast<uint32_t>(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') d = static_cast<uint32_t>(c - 'A' + 10);
+                else break;
+                v = (v << 4) | d;
+                any = true;
+                ++p;
+            }
+            if (ok) *ok = any;
+            return v;
+        };
+        const char *p = raw + 6;
+        bool ok1 = false, ok2 = false, ok3 = false;
+        const uint32_t addr = parseHex(p, &ok1);
+        const uint32_t reg  = parseHex(p, &ok2);
+        const uint32_t val  = parseHex(p, &ok3);
+        if (!ok1 || !ok2 || !&tb371fc_smartpa_rw) {
+            s.reply.writeStr("[usb] usage: pa.rw <addr_hex> <reg_hex> [val_hex]\r\n");
+        } else {
+            uint16_t rb = 0;
+            const bool ok = tb371fc_smartpa_rw(static_cast<uint8_t>(addr), static_cast<uint8_t>(reg),
+                                               ok3, static_cast<uint16_t>(val), &rb);
+            snprintf(buf, sizeof(buf), "[usb] PA: %s 0x%02x[0x%02x] -> 0x%04x (%s)\r\n",
+                     ok3 ? "wr" : "rd", addr & 0xffu, reg & 0xffu, rb, ok ? "ok" : "err");
+            s.reply.writeStr(buf);
         }
     } else if (strEq(raw, "audio tone") || strStarts(raw, "audio tone ")) {
         uint32_t ms = 1200u;

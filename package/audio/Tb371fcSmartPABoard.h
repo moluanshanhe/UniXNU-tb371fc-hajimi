@@ -72,9 +72,11 @@ extern "C" {
 #define TFA9894_REG_SYS_CTRL1       0x01u
 #define TFA9894_REG_AUDIO_CTRL      0x02u
 #define TFA9894_REG_REV             0x03u
+#define TFA9894_REG_CLK_CTRL        0x04u
 #define TFA9894_REG_KEY2            0x0fu
 #define TFA9894_REG_STATUS0         0x10u
 #define TFA9894_REG_STATUS1         0x11u
+#define TFA9894_REG_STATUS4         0x14u
 #define TFA9894_REG_TDM_CFG0        0x20u
 #define TFA9894_REG_TDM_CFG1        0x21u
 #define TFA9894_REG_TDM_CFG2        0x22u
@@ -92,22 +94,23 @@ extern "C" {
 #define TFA9894_REV_N2A1            0x2a94u
 #define TFA9894_REV_N2A2            0x3a94u
 
+#define TFA9894_STATUS0_PLLS        (1u << 1) /* PLL lock: bf 0x1010 */
 #define TFA9894_STATUS0_CLKS        (1u << 6) /* tfa9894_dsp_system_stable: bf 0x1060 */
 
 typedef struct {
     const char *name;
     uint8_t addr;
     uint8_t reset_gpio;
-    uint8_t tdm_slot;     /* TDMSPKS in reg 0x24[15:12] */
-    uint16_t tdm_cfg3;    /* reg 0x23[7:0]: TX/sense slots */
-    uint16_t tdm_cfg4;    /* reg 0x24[15:12] | [7:0] */
+    uint8_t tdm_slot;     /* Dedicated RX slot 0..3 (TDMSPKS in reg 0x23[3:0] for bypass mode) */
+    uint16_t tdm_cfg3;    /* reg 0x23[7:0]: TDMDCS[7:4] | TDMSPKS[3:0] */
+    uint16_t tdm_cfg4;    /* reg 0x24[15:12] (TDMCF2S) | [7:0] */
 } Tb371fcPaSlot;
 
 static const Tb371fcPaSlot kTb371fcPaSlots[TB371FC_PA_COUNT] = {
     {"pri_l", TB371FC_PA_ADDR_PRI_L, TB371FC_PA_RST_PRI_L, 0u, 0x0010u, 0x0010u},
-    {"pri_r", TB371FC_PA_ADDR_PRI_R, TB371FC_PA_RST_PRI_R, 1u, 0x0010u, 0x1010u},
+    {"pri_r", TB371FC_PA_ADDR_PRI_R, TB371FC_PA_RST_PRI_R, 1u, 0x0001u, 0x1010u},
     {"sec_l", TB371FC_PA_ADDR_SEC_L, TB371FC_PA_RST_SEC_L, 2u, 0x0032u, 0x2010u},
-    {"sec_r", TB371FC_PA_ADDR_SEC_R, TB371FC_PA_RST_SEC_R, 3u, 0x0032u, 0x3010u},
+    {"sec_r", TB371FC_PA_ADDR_SEC_R, TB371FC_PA_RST_SEC_R, 3u, 0x0023u, 0x3010u},
 };
 
 typedef struct {
@@ -171,21 +174,29 @@ static const Tb371fcPaRegOp kTfa9894SpecN2[] = {
 static const Tb371fcPaRegOp kTfa9894BoardCommon[] = {
     {0x21u, 0x0f0fu, 0x0304u}, /* 4 slots, 128 BCK/frame (6.144 MHz @ 48 kHz) */
     {0x22u, 0x7c1fu, 0x7c1fu}, /* 32-bit slot length (31), 32-bit sample size (31, MSB-aligned) */
-    {0x20u, 0x01deu, 0x0046u}, /* TDM enable, RX enable, 1-bit sync delay */
+    {0x20u, 0x01dfu, 0x0047u}, /* TDME=1, TDMSPKE=1, TDMDCE=1, TDMCF2E=1, TDMCLINV=0, TDMFSPOL=0 */
     {0x70u, 0xffc0u, 0x8fc0u}, /* DC-DC boost settings */
-    {0x57u, 0x00ffu, 0x0044u}, /* Amp/current sense settings */
+    {0x57u, 0x00ffu, 0x0044u}, /* Amp/current sense gain settings */
     {0x72u, 0x7c1fu, 0x3409u}, /* Boost current/voltage limits */
     {0x50u, 0x803cu, 0x8010u}, /* Audio gain & limiter settings */
-    {0x02u, 0x07efu, 0x02c8u}, /* 48 kHz sample rate (AUDFS=8) + clock config */
+    {0x02u, 0x07efu, 0x02c8u}, /* 48 kHz sample rate (AUDFS=8) + FRACTDEL=0x16 */
 };
 
-/* Pure-I2C DSP-bypass power-on & unmute sequence (from TB371FC tfa98xx_QS.cnt profile "bypass"
- * and audio_tfa98xx.ko tfa9894_set_mute). Applied after PRI_TDM_RX_0 clock is running. */
+/* Pure-I2C DSP-bypass power-on preamble (from TB371FC tfa98xx_QS.cnt profile "bypass" and
+ * audio_tfa98xx.ko tfa_dev_set_state TFA_STATE_INIT_CF). Setting MANSCONF=1 (0x01[2]) BEFORE
+ * clearing PWDN=0 (0x00[0]) is mandatory so the HW manager exits wait_for_source_settings
+ * and locks the PLL (PLLS=1, CLKS=1). */
+static const Tb371fcPaRegOp kTfa9894BypassPowerOn[] = {
+    {0x04u, 0x0040u, 0x0000u}, /* tfa9894_set_osc_powerdown(0): MANAOOSC=0 */
+    {0x57u, 0x0300u, 0x0000u}, /* bypass profile: DCINSEL=0 */
+    {0x01u, 0x0007u, 0x0004u}, /* bypass profile: AMPINSEL=0 + TFA_STATE_INIT_CF: MANSCONF=1 */
+    {0x00u, 0x207du, 0x2018u}, /* PWDN=0, CFE=0, AMPE=1, DCA=1, SBSL=0, AMPC=0, HPFBYP=1 */
+};
+
+/* Transition to TFA_STATE_OPERATING (SBSL=1) and unmute (CFSM=0) once CLKS=1. */
 static const Tb371fcPaRegOp kTfa9894BypassPlay[] = {
-    {0x01u, 0x0003u, 0x0000u}, /* bypass mode control */
-    {0x57u, 0x0300u, 0x0000u}, /* bypass mode */
-    {0x00u, 0x205du, 0x2018u}, /* PWDN=0, CFE=0 (DSP off), AMPE=1, DCA=1, SBSL=0, BYP(bit13)=1 */
-    {0x51u, 0x0008u, 0x0000u}, /* tfa9894_set_mute(0): MUTE=0 */
+    {0x00u, 0x0039u, 0x0038u}, /* PWDN=0, AMPE=1, DCA=1, SBSL=1 (operating) */
+    {0x51u, 0x0008u, 0x0000u}, /* tfa9894_set_mute(0): CFSM=0 (unmute) */
 };
 
 static inline uint32_t tb371fc_pa_tlmm_ctl(uint32_t tile, uint32_t gpio)

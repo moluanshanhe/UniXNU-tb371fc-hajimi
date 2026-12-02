@@ -424,11 +424,11 @@ int apr_asm_mem_map_rsp(const AprMessage *m, uint32_t *handle)
 
 int apr_asm_write_done(const AprMessage *m, uint8_t *buf_index, uint32_t *status)
 {
-    /* ASM_DATA_EVENT_WRITE_DONE_V2 carries {request opcode echo, status}; q6asm.c:2186 rejects a payload shorter than two u32 and
-     * :2203 reads the completed buffer back out of the token instead of the payload. */
+    /* struct asm_data_event_write_done_v2 (apr_audio-v2.h:7410) is {u32 buf_addr_lsw, u32 buf_addr_msw,
+     * u32 mem_map_handle, u32 status} (16 bytes); keep 8-byte fallback for legacy unit tests. */
     if (m->opcode != APR_OP_ASM_WRITE_DONE_V2 || m->payload_bytes < 8u) return -1;
     *buf_index = apr_asm_token_buf_index(m->token);
-    if (status) *status = le32(m->payload + 4u);
+    if (status) *status = m->payload_bytes >= 16u ? le32(m->payload + 12u) : le32(m->payload + 4u);
     return 0;
 }
 

@@ -37,6 +37,7 @@ uint32_t gResetInverted;
 uint16_t gRevs[TB371FC_PA_COUNT];
 uint16_t gStatus0[TB371FC_PA_COUNT];
 uint16_t gStatus1[TB371FC_PA_COUNT];
+uint16_t gStatus4[TB371FC_PA_COUNT];
 uint32_t gProbeRcs[TB371FC_PA_COUNT];
 uint32_t gTransfers, gErrors;
 uint32_t gErrClass, gErrStatus;
@@ -78,7 +79,7 @@ bool clocksOn() {
             ++us;
         }
         if (us >= 200u) {
-            kprintf("[pa] halt 0x%05x stuck (val=0x%08x)\n", halt, rd(gGcc.va, halt));
+            IOLog("[pa] halt 0x%05x stuck (val=0x%08x)\n", halt, rd(gGcc.va, halt));
             return false;
         }
     }
@@ -90,7 +91,7 @@ bool startSe15Root() {
     const uint32_t preCmd = rd(gGcc.va, TB371FC_PA_S1_RCG_CMD);
     const uint32_t preCfg = rd(gGcc.va, TB371FC_PA_S1_RCG_CFG);
     if (preCmd == 0xffffffffu) {
-        kprintf("[pa] gcc not readable\n");
+        IOLog("[pa] gcc not readable\n");
         return false;
     }
     wr(gGcc.va, TB371FC_PA_S1_RCG_CMD, preCmd | TB371FC_PA_RCG_ROOT_EN);
@@ -105,7 +106,7 @@ bool startSe15Root() {
         IOSleep(1);
     }
     wr(gGcc.va, TB371FC_PA_S1_RCG_CMD, rd(gGcc.va, TB371FC_PA_S1_RCG_CMD) & ~TB371FC_PA_RCG_ROOT_EN);
-    kprintf("[pa] se15 rcg pre cfg=0x%08x cmd=0x%08x -> cfg=0x%08x cmd=0x%08x ok=%d s1=0x%08x\n",
+    IOLog("[pa] se15 rcg pre cfg=0x%08x cmd=0x%08x -> cfg=0x%08x cmd=0x%08x ok=%d s1=0x%08x\n",
             preCfg, preCmd, rd(gGcc.va, TB371FC_PA_S1_RCG_CFG), rd(gGcc.va, TB371FC_PA_S1_RCG_CMD),
             gRcgOk, rd(gGcc.va, TB371FC_PA_WRAP2_S1_CBCR));
     return gRcgOk;
@@ -123,7 +124,7 @@ bool configurePins() {
     const uint32_t sclCtl = tb371fc_pa_tlmm_ctl(TB371FC_PA_TILE_SOUTH, TB371FC_PA_GPIO_SCL);
     wr(gTlmm.va, sdaCtl, (rd(gTlmm.va, sdaCtl) & ~(kPinPullBits | kPinMuxBits | kPinDriveBits)) | (TB371FC_PA_I2C_FUNC_QUP15 << 2));
     wr(gTlmm.va, sclCtl, (rd(gTlmm.va, sclCtl) & ~(kPinPullBits | kPinMuxBits | kPinDriveBits)) | (TB371FC_PA_I2C_FUNC_QUP15 << 2));
-    kprintf("[pa] pins sda44=0x%08x scl45=0x%08x rst115=0x%08x/0x%08x\n",
+    IOLog("[pa] pins sda44=0x%08x scl45=0x%08x rst115=0x%08x/0x%08x\n",
             rd(gTlmm.va, sdaCtl), rd(gTlmm.va, sclCtl),
             rd(gTlmm.va, tb371fc_pa_tlmm_ctl(TB371FC_PA_TILE_NORTH, TB371FC_PA_RST_PRI_L)),
             rd(gTlmm.va, tb371fc_pa_tlmm_ctl(TB371FC_PA_TILE_NORTH, TB371FC_PA_RST_PRI_L) + 4u));
@@ -277,15 +278,15 @@ extern "C" void tb371fc_smartpa_probe(void) {
     if (!paEn && !audioEn) return;
     gProbed = true;
 
-    kprintf("[pa] start tb371-pa=%u tb371-audio=%u se=0x%llx\n", paEn, audioEn, TB371FC_PA_SE_BASE);
+    IOLog("[pa] start tb371-pa=%u tb371-audio=%u se=0x%llx\n", paEn, audioEn, TB371FC_PA_SE_BASE);
     if (!mapWindow(gGcc, TB371FC_PA_GCC_BASE, TB371FC_PA_GCC_SIZE) ||
         !mapWindow(gSe, TB371FC_PA_SE_BASE, TB371FC_PA_SE_SIZE) ||
         !mapWindow(gTlmm, TB371FC_PA_TLMM_BASE, TB371FC_PA_TLMM_SIZE)) {
-        kprintf("[pa] map failed gcc=%d se=%d tlmm=%d\n", gGcc.va != nullptr, gSe.va != nullptr, gTlmm.va != nullptr);
+        IOLog("[pa] map failed gcc=%d se=%d tlmm=%d\n", gGcc.va != nullptr, gSe.va != nullptr, gTlmm.va != nullptr);
         return;
     }
     if (!clocksOn()) {
-        kprintf("[pa] wrap2 clocks did not come up\n");
+        IOLog("[pa] wrap2 clocks did not come up\n");
         return;
     }
     (void)startSe15Root();
@@ -295,18 +296,18 @@ extern "C" void tb371fc_smartpa_probe(void) {
     const GeniIo io = {ioRead, ioWrite, const_cast<uint32_t *>(gSe.va)};
     uint32_t config = 0;
     if (geni_i2c_prepare(&gBus, &io, TB371FC_PA_ADDR_PRI_L, &config) != 0) {
-        kprintf("[pa] geni not usable proto=%u clk=0x%08x scl=0x%08x ifdis=%u\n",
+        IOLog("[pa] geni not usable proto=%u clk=0x%08x scl=0x%08x ifdis=%u\n",
                 config >> 24, config & 0xffffffu, rd(gSe.va, GENI_SCL_COUNTERS),
                 rd(gSe.va, GENI_IF_DISABLE) & 1u);
         return;
     }
     gBusReady = true;
-    kprintf("[pa] geni ready proto=%u clk=0x%08x\n", config >> 24, config & 0xffffffu);
+    IOLog("[pa] geni ready proto=%u clk=0x%08x\n", config >> 24, config & 0xffffffu);
 
     for (unsigned inv = 0; inv < 2u; ++inv) {
         pulseResets(inv != 0u);
         const uint32_t found = probeAll();
-        kprintf("[pa] probe inv=%u found=0x%x rev=0x%04x,0x%04x,0x%04x,0x%04x rc=%u,%u,%u,%u err=%u st=0x%08x\n",
+        IOLog("[pa] probe inv=%u found=0x%x rev=0x%04x,0x%04x,0x%04x,0x%04x rc=%u,%u,%u,%u err=%u st=0x%08x\n",
                 inv, found, gRevs[0], gRevs[1], gRevs[2], gRevs[3],
                 gProbeRcs[0], gProbeRcs[1], gProbeRcs[2], gProbeRcs[3], gErrClass, gErrStatus);
         if (found) {
@@ -317,37 +318,71 @@ extern "C" void tb371fc_smartpa_probe(void) {
                 if (!(found & (1u << i))) continue;
                 if (initOneTfa9894(i, gRevs[i])) ++inited;
             }
-            kprintf("[pa] tfa9894 init done slots=%u/4 transfers=%u errors=%u\n", inited, gTransfers, gErrors);
+            IOLog("[pa] tfa9894 init done slots=%u/4 transfers=%u errors=%u\n", inited, gTransfers, gErrors);
             return;
         }
     }
-    kprintf("[pa] no amplifier answered transfers=%u errors=%u\n", gTransfers, gErrors);
+    IOLog("[pa] no amplifier answered transfers=%u errors=%u\n", gTransfers, gErrors);
 }
 
 extern "C" uint32_t tb371fc_smartpa_play(void) {
     if (gPlayed) return gPlayedMask;
     if (!gBusReady || !gFoundMask) return 0u;
     unsigned ready = 0;
+    // Phase 1: TFA_STATE_INIT_CF (MANAOOSC=0, DCINSEL=0, AMPINSEL=0, MANSCONF=1, PWDN=0, SBSL=0).
+    for (unsigned i = 0; i < TB371FC_PA_COUNT; ++i) {
+        if (!(gFoundMask & (1u << i))) continue;
+        const uint8_t addr = kTb371fcPaSlots[i].addr;
+        applyOps(addr, kTfa9894BypassPowerOn,
+                 static_cast<uint32_t>(sizeof(kTfa9894BypassPowerOn) / sizeof(kTfa9894BypassPowerOn[0])));
+        gPlayedMask |= 1u << i;
+        ++ready;
+    }
+    // Wait up to 50 ms for all active amplifiers to lock PLL and assert CLKS (reg 0x10 bit 6).
+    unsigned clksMask = 0u, waitedMs = 0u;
+    for (unsigned ms = 0; ms < 50u; ++ms) {
+        clksMask = 0u;
+        for (unsigned i = 0; i < TB371FC_PA_COUNT; ++i) {
+            if (!(gFoundMask & (1u << i))) continue;
+            uint16_t st0 = 0;
+            if (readReg16(kTb371fcPaSlots[i].addr, TFA9894_REG_STATUS0, &st0)) {
+                gStatus0[i] = st0;
+                if (st0 & TFA9894_STATUS0_CLKS) clksMask |= 1u << i;
+            }
+        }
+        waitedMs = ms;
+        if ((clksMask & gFoundMask) == gFoundMask) break;
+        IOSleep(1);
+    }
+    // Phase 2: TFA_STATE_OPERATING (SBSL=1) + unmute (CFSM=0).
     for (unsigned i = 0; i < TB371FC_PA_COUNT; ++i) {
         if (!(gFoundMask & (1u << i))) continue;
         const uint8_t addr = kTb371fcPaSlots[i].addr;
         applyOps(addr, kTfa9894BypassPlay,
                  static_cast<uint32_t>(sizeof(kTfa9894BypassPlay) / sizeof(kTfa9894BypassPlay[0])));
-        gPlayedMask |= 1u << i;
-        ++ready;
     }
-    IOSleep(10);
+    IOSleep(15);
+    uint16_t r00 = 0, r01 = 0, r04 = 0, r51 = 0;
     for (unsigned i = 0; i < TB371FC_PA_COUNT; ++i) {
         if (!(gFoundMask & (1u << i))) continue;
         const uint8_t addr = kTb371fcPaSlots[i].addr;
         (void)readReg16(addr, TFA9894_REG_STATUS0, &gStatus0[i]);
         (void)readReg16(addr, TFA9894_REG_STATUS1, &gStatus1[i]);
+        (void)readReg16(addr, TFA9894_REG_STATUS4, &gStatus4[i]);
+        if (i == 0u) {
+            (void)readReg16(addr, TFA9894_REG_SYS_CTRL0, &r00);
+            (void)readReg16(addr, TFA9894_REG_SYS_CTRL1, &r01);
+            (void)readReg16(addr, TFA9894_REG_CLK_CTRL, &r04);
+            (void)readReg16(addr, TFA9894_REG_AUDIO_MUTE, &r51);
+        }
     }
     gPlayed = true;
-    kprintf("[pa] play slots=%u mask=0x%x st0=0x%04x,0x%04x,0x%04x,0x%04x st1=0x%04x,0x%04x,0x%04x,0x%04x\n",
-            ready, gPlayedMask,
-            gStatus0[0], gStatus0[1], gStatus0[2], gStatus0[3],
-            gStatus1[0], gStatus1[1], gStatus1[2], gStatus1[3]);
+    IOLog("[pa] play slots=%u mask=0x%x clks=0x%x(%ums) r00=0x%04x r01=0x%04x r04=0x%04x r51=0x%04x "
+          "st0=%04x,%04x,%04x,%04x st1=%04x,%04x,%04x,%04x st4=%04x,%04x,%04x,%04x\n",
+          ready, gPlayedMask, clksMask, waitedMs, r00, r01, r04, r51,
+          gStatus0[0], gStatus0[1], gStatus0[2], gStatus0[3],
+          gStatus1[0], gStatus1[1], gStatus1[2], gStatus1[3],
+          gStatus4[0], gStatus4[1], gStatus4[2], gStatus4[3]);
     return ready;
 }
 
@@ -358,15 +393,52 @@ extern "C" void tb371fc_smartpa_snapshot(char *out, size_t cap) {
             if (!(gFoundMask & (1u << i))) continue;
             (void)readReg16(kTb371fcPaSlots[i].addr, TFA9894_REG_STATUS0, &gStatus0[i]);
             (void)readReg16(kTb371fcPaSlots[i].addr, TFA9894_REG_STATUS1, &gStatus1[i]);
+            (void)readReg16(kTb371fcPaSlots[i].addr, TFA9894_REG_STATUS4, &gStatus4[i]);
         }
     }
     snprintf(out, cap,
              "pa: probed=%u bus=%u rcg=%u inv=%u found=0x%x played=0x%x "
-             "rev=%04x,%04x,%04x,%04x st0=%04x,%04x,%04x,%04x st1=%04x,%04x,%04x,%04x xfer=%u err=%u",
+             "rev=%04x,%04x,%04x,%04x st0=%04x,%04x,%04x,%04x st1=%04x,%04x,%04x,%04x st4=%04x,%04x,%04x,%04x xfer=%u err=%u",
              unsigned(gProbed), unsigned(gBusReady), unsigned(gRcgOk), gResetInverted,
              gFoundMask, gPlayedMask,
              gRevs[0], gRevs[1], gRevs[2], gRevs[3],
              gStatus0[0], gStatus0[1], gStatus0[2], gStatus0[3],
              gStatus1[0], gStatus1[1], gStatus1[2], gStatus1[3],
+             gStatus4[0], gStatus4[1], gStatus4[2], gStatus4[3],
              gTransfers, gErrors);
+}
+
+extern "C" void tb371fc_smartpa_dump(char *out, size_t cap) {
+    if (!out || !cap) return;
+    if (!gBusReady || !gFoundMask) {
+        snprintf(out, cap, "pa.dump: bus=%u found=0x%x\r\n", unsigned(gBusReady), gFoundMask);
+        return;
+    }
+    static const uint8_t kRegs[] = {0x00u, 0x01u, 0x02u, 0x04u, 0x10u, 0x11u, 0x14u, 0x20u, 0x21u, 0x22u, 0x23u, 0x24u, 0x50u, 0x51u, 0x57u};
+    size_t pos = 0;
+    for (unsigned i = 0; i < TB371FC_PA_COUNT; ++i) {
+        if (!(gFoundMask & (1u << i))) continue;
+        const uint8_t addr = kTb371fcPaSlots[i].addr;
+        int n = snprintf(out + pos, cap - pos, "%s(0x%02x):", kTb371fcPaSlots[i].name, addr);
+        if (n > 0 && static_cast<size_t>(n) < cap - pos) pos += static_cast<size_t>(n);
+        for (uint8_t reg : kRegs) {
+            uint16_t v = 0;
+            const bool ok = readReg16(addr, reg, &v);
+            n = snprintf(out + pos, cap - pos, ok ? " %02x=%04x" : " %02x=ERR", reg, v);
+            if (n > 0 && static_cast<size_t>(n) < cap - pos) pos += static_cast<size_t>(n);
+        }
+        n = snprintf(out + pos, cap - pos, "\r\n");
+        if (n > 0 && static_cast<size_t>(n) < cap - pos) pos += static_cast<size_t>(n);
+    }
+}
+
+extern "C" bool tb371fc_smartpa_rw(uint8_t addr, uint8_t reg, bool write, uint16_t val, uint16_t *out) {
+    if (!gBusReady) return false;
+    if (write) {
+        if (!writeReg16(addr, reg, val)) return false;
+    }
+    uint16_t rb = 0;
+    const bool ok = readReg16(addr, reg, &rb);
+    if (out) *out = rb;
+    return ok;
 }

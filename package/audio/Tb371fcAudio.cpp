@@ -143,6 +143,21 @@ struct Audio {
 };
 Audio gAudio;
 
+// Safe zero-fill for kIOMapWriteCombineCache PCM DMA buffer (never emits `dc zva` on Kryo 585).
+void wcZeroBytes(volatile uint8_t *dst, size_t bytes) {
+    while (bytes && (reinterpret_cast<uintptr_t>(dst) & 7u)) {
+        *dst++ = 0u;
+        --bytes;
+    }
+    volatile uint64_t *p = reinterpret_cast<volatile uint64_t *>(dst);
+    while (bytes >= 8u) {
+        *p++ = 0ULL;
+        bytes -= 8u;
+    }
+    dst = reinterpret_cast<volatile uint8_t *>(p);
+    while (bytes--) *dst++ = 0u;
+}
+
 void cleanToPoc(const void *start, size_t length) {
     uint64_t ctr;
     __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
@@ -165,7 +180,7 @@ void noteBad(int code, const uint8_t *data, uint32_t length) {
     gAudio.badTally[i] = gAudio.badTally[i] + 1u;
     if (gAudio.badSeen & (1u << i)) return;
     gAudio.badSeen |= 1u << i;
-    kprintf("[apr] bad=%d len=%u n=%u h=%x:%x:%x:%x:%x\n", code, length, gAudio.badTally[i],
+    IOLog("[apr] bad=%d len=%u n=%u h=%x:%x:%x:%x:%x\n", code, length, gAudio.badTally[i],
             length >= 4u ? headWord(data) : 0u, length >= 8u ? headWord(data + 4) : 0u,
             length >= 12u ? headWord(data + 8) : 0u, length >= 16u ? headWord(data + 12) : 0u,
             length >= 20u ? headWord(data + 16) : 0u);
@@ -195,13 +210,13 @@ void reached(int step) {
     absolutetime_to_nanoseconds(mach_absolute_time() - gAudio.upAt, &ns);
     native_audio_stats[7] = (int32_t)(ns / 1000000ULL);
     if (native_audio_stats[0] != step)
-        kprintf("[apr] step=%d ms=%d status=%d op=%x\n", step, native_audio_stats[7],
+        IOLog("[apr] step=%d ms=%d status=%d op=%x\n", step, native_audio_stats[7],
                 native_audio_stats[3], native_audio_stats[10]);
     native_audio_stats[0] = step;
 }
 
 void linkRow() {
-    kprintf("[apr] link data=%d drop=%d unmatch=%d feat=%x intents=%d/%d remote=%d/%d "
+    IOLog("[apr] link data=%d drop=%d unmatch=%d feat=%x intents=%d/%d remote=%d/%d "
             "hist=%d,%d,%d,%d,%d,%d,%d,%d raw=%x:%x:%x:%x/%d\n",
             native_adsp_glink[0], native_adsp_glink[1], native_adsp_glink[28], native_adsp_glink[2],
             native_adsp_glink[3], native_adsp_glink[4], native_adsp_glink[5], native_adsp_glink[6],
@@ -214,7 +229,7 @@ void linkRow() {
 void failed(int step) {
     native_audio_stats[0] = -step;
     record();
-    kprintf("[apr] fail step=%d status=%d op=%x tries=%d tx=%d rx=%d link=%x opens=%d sent=%d ans=%d none=%d ref=%d bad=%d "
+    IOLog("[apr] fail step=%d status=%d op=%x tries=%d tx=%d rx=%d link=%x opens=%d sent=%d ans=%d none=%d ref=%d bad=%d "
             "glink=%d:%d:%d cid=%d ack=%d rop=%d unmatch=%d/%x,%d\n", step,
             native_audio_stats[3], native_audio_stats[10], gAudio.tries, native_adsp_stats[10], native_adsp_stats[9],
             native_adsp_stats[11], native_adsp_stats[12], native_audio_stats[1], native_audio_stats[2],
@@ -246,6 +261,7 @@ bool muxPads() {
     static const uint32_t kPads[] = {138u, 139u, 140u, 141u};
     const uint32_t muxMask = 0xfu << kMuxBit;
     if (!gTlmm) return false;
+    uint32_t rb[4] = {};
     for (unsigned i = 0; i < 4u; ++i) {
         const uint32_t ctl = padCtl(kPads[i]);
         uint32_t value = *reinterpret_cast<volatile uint32_t *>(gTlmm + ctl);
@@ -255,8 +271,10 @@ bool muxPads() {
         value |= kDrive8mA << kDrvBit;
         *reinterpret_cast<volatile uint32_t *>(gTlmm + ctl) = value;
         *reinterpret_cast<volatile uint32_t *>(gTlmm + ctl + 4u) |= kPinHigh;
-        if ((*reinterpret_cast<volatile uint32_t *>(gTlmm + ctl) & muxMask) != (1u << kMuxBit)) return false;
+        rb[i] = *reinterpret_cast<volatile uint32_t *>(gTlmm + ctl);
+        if ((rb[i] & muxMask) != (1u << kMuxBit)) return false;
     }
+    IOLog("[apr] pads 138..141=0x%04x,0x%04x,0x%04x,0x%04x\n", rb[0], rb[1], rb[2], rb[3]);
     return true;
 }
 
@@ -274,7 +292,11 @@ uint32_t encClock(uint8_t *out, uint32_t capacity, uint32_t) {
     return apr_afe_clock_set(out, capacity, &clk);
 }
 uint32_t encTdm(uint8_t *out, uint32_t capacity, uint32_t token) {
-    const AprTdmCfg cfg = {kChannels, kRate, kBits, AFE_LINEAR_PCM_DATA, AFE_PORT_TDM_SHORT_SYNC_SLOT_MODE,
+    // TB371FC stock DTS (qcom,msm-dai-tdm-pri-rx): sync-mode=0 (SHORT_SYNC_BIT_MODE), sync-src=1,
+    // data-out=0, invert-sync=1, data-delay=1.
+    unsigned syncMode = AFE_PORT_TDM_SHORT_SYNC_BIT_MODE;
+    (void)PE_parse_boot_argn("tb371-tdm-sync", &syncMode, sizeof(syncMode));
+    const AprTdmCfg cfg = {kChannels, kRate, kBits, AFE_LINEAR_PCM_DATA, (uint16_t)syncMode,
                            AFE_PORT_TDM_SYNC_SRC_INTERNAL, 4u, 0u, 1u, 1u, 32u, 0xfu};
     return apr_afe_tdm_config(out, capacity, token, kTdmPort, &cfg);
 }
@@ -377,7 +399,7 @@ void unknownRow() {
         const uint32_t s = d->selector[i], w = d->where[i];
         const char sel[5] = {(char)(s >> 24), (char)(s >> 16), (char)(s >> 8), (char)s, 0};
         const char scope[2] = {(char)(w & 0xff), 0};
-        kprintf("[apr] unk=%u %s obj=%u sc=%s\n", i, sel, (unsigned)(w >> 24), scope);
+        IOLog("[apr] unk=%u %s obj=%u sc=%s\n", i, sel, (unsigned)(w >> 24), scope);
     }
     if (n > gAudio.unknownSeen) gAudio.unknownSeen = n < SHENG_AUDIO_DIAG_SLOTS ? n : SHENG_AUDIO_DIAG_SLOTS;
 }
@@ -397,7 +419,7 @@ void traceRow() {
         }
         const uint32_t sc = (w >> 16) & 0xffu;
         const char *act = kind == 0 ? "get" : kind == 1 ? "set" : kind == 4 ? "call" : kind == 8 ? "throw" : "other";
-        kprintf("[apr] tr=%u %s:%08x obj=%u sc=%c %s%s\n", i, text, s, (unsigned)(w >> 24) & 0xffu,
+        IOLog("[apr] tr=%u %s:%08x obj=%u sc=%c %s%s\n", i, text, s, (unsigned)(w >> 24) & 0xffu,
                 sc >= 0x20u && sc < 0x7fu ? (char)sc : '-', act, (w & 2u) ? " failed" : "");
     }
     if (n > gAudio.traceSeen) gAudio.traceSeen = n < SHENG_AUDIO_TRACE_SLOTS ? n : SHENG_AUDIO_TRACE_SLOTS;
@@ -478,7 +500,7 @@ void serviceRow() {
     if (key == gAudio.lastRow && gAudio.resync == gAudio.resyncRow) return;
     gAudio.lastRow = key;
     gAudio.resyncRow = gAudio.resync;
-    kprintf("[apr] os=%u want=%u sets=%u opens=%d maps=%d played=%u late=%u holes=%u peak=%u wrot=%u resync=%u gap=%u derr=%u clk=%u/%d\n",
+    IOLog("[apr] os=%u want=%u sets=%u opens=%d maps=%d played=%u late=%u holes=%u peak=%u wrot=%u resync=%u gap=%u derr=%u clk=%u/%d\n",
             gAudio.volumeMilli, gAudio.want, gAudio.volumeSets, native_audio_service[1], native_audio_service[5],
             (unsigned)(gAudio.completed * kPeriodFrames), gAudio.late, gAudio.holes,
             (unsigned)native_audio_service[7] & 0xffffu,
@@ -507,7 +529,9 @@ void issueWrite() {
     if (toneLeft > 0u) {
         const uint32_t take = toneLeft < kPeriodFrames ? toneLeft : kPeriodFrames;
         fillTone(samples, take);
-        if (take < kPeriodFrames) memset(samples + take * kChannels, 0, (kPeriodFrames - take) * kChannels * sizeof(int16_t));
+        if (take < kPeriodFrames)
+            wcZeroBytes(reinterpret_cast<volatile uint8_t *>(samples + take * kChannels),
+                        (kPeriodFrames - take) * kChannels * sizeof(int16_t));
         __atomic_sub_fetch(&gAudio.toneFramesLeft, take, __ATOMIC_RELEASE);
     } else if (fromRing) {
         const uint64_t own = gAudio.issued * kPeriodFrames;
@@ -523,13 +547,19 @@ void issueWrite() {
         takeRing(samples, start);
         watchRing(start, samples);
     } else {
-        memset(samples, 0, kRegionBytes);
+        wcZeroBytes(reinterpret_cast<volatile uint8_t *>(samples), kRegionBytes);
     }
     gAudio.issued++;
     cleanToPoc(gAudio.pcmVa + (uint64_t)region * kRegionBytes, kRegionBytes);
     const uint32_t token = apr_asm_token(kSession, kStream, (uint8_t)region, ASM_TOKEN_NO_WAIT);
+    const uint64_t bufAddr = (gAudio.pcmPa + (uint64_t)region * kRegionBytes) | kSidTag;
+    if (gAudio.issued == 1u) {
+        IOLog("[apr] first write addr=0x%llx hdl=0x%x bytes=%u tone=%u\n",
+              (unsigned long long)bufAddr, gAudio.memHandle, kRegionBytes,
+              __atomic_load_n(&gAudio.toneFramesLeft, __ATOMIC_RELAXED));
+    }
     const uint32_t n = apr_asm_write(packet, sizeof(packet), token, kSession, kStream,
-                                     (gAudio.pcmPa + (uint64_t)region * kRegionBytes) | kSidTag,
+                                     bufAddr,
                                      gAudio.memHandle, kRegionBytes, region, 0ULL, APR_ASM_NO_TIMESTAMP);
     if (!n) {
         failed(StPlaying);
@@ -567,15 +597,15 @@ void advance() {
     if (gAudio.step >= (int)kSteps) {
         native_audio_stats[0] = StPlaying;
         gAudio.playAt = mach_absolute_time();
-        kprintf("[apr] pa=%u\n", tb371fc_smartpa_play());
+        IOLog("[apr] pa=%u\n", tb371fc_smartpa_play());
         if (gAudio.serving) __atomic_or_fetch(&gAudio.ctl->state, ShengAudioOutputReady, __ATOMIC_ACQ_REL);
         unsigned bootTone = 0u;
         if (PE_parse_boot_argn("tb371-audio-tone", &bootTone, sizeof(bootTone)) && bootTone) {
             const uint32_t ms = bootTone > 10u ? bootTone : 1200u;
             __atomic_store_n(&gAudio.toneFramesLeft, (ms * kRate) / 1000u, __ATOMIC_RELEASE);
-            kprintf("[apr] boot tone armed (%u ms @ 440 Hz)\n", ms);
+            IOLog("[apr] boot tone armed (%u ms @ 440 Hz)\n", ms);
         }
-        kprintf("[apr] os=stream ticks=%u per frame\n",
+        IOLog("[apr] os=stream ticks=%u per frame\n",
                 (unsigned)(gAudio.ctl ? (gAudio.ctl->ticks_per_frame_q32 >> 32) : 0ULL));
         gAudio.pace->setTimeoutMS(kRetryMs);
         return;
@@ -596,7 +626,7 @@ void endRung(int cause) {
     const uint32_t tries = gAudio.tries;
     gAudio.tries = 0;
     record();
-    kprintf("[apr] skip step=%d cause=%d tries=%u tx=%d rx=%d ans=%d status=%d op=%x\n", s.step, cause,
+    IOLog("[apr] skip step=%d cause=%d tries=%u tx=%d rx=%d ans=%d status=%d op=%x\n", s.step, cause,
             tries, native_adsp_stats[10], native_adsp_stats[9], native_audio_stats[2],
             native_audio_stats[3], native_audio_stats[10]);
     linkRow();
@@ -655,11 +685,11 @@ void inboxFired(OSObject *, IOInterruptEventSource *, int) {
             apr_pending_init(&gAudio.pending);
             gAudio.step = 0;
             if (gAudio.level >= 3u && !gAudio.serving) {
-                if (!setupShared()) kprintf("[apr] os=page fail\n");
-                else if (!publishService()) kprintf("[apr] os=publish fail\n");
+                if (!setupShared()) IOLog("[apr] os=page fail\n");
+                else if (!publishService()) IOLog("[apr] os=publish fail\n");
                 else {
                     __atomic_store_n(&gAudio.serving, 1u, __ATOMIC_RELEASE);
-                    kprintf("[apr] os=service ticks=%u per frame\n",
+                    IOLog("[apr] os=service ticks=%u per frame\n",
                             (unsigned)(gAudio.ctl->ticks_per_frame_q32 >> 32));
                     gAudio.pace->setTimeoutMS(kRetryMs);
                 }
@@ -710,7 +740,7 @@ void inboxFired(OSObject *, IOInterruptEventSource *, int) {
         if (m.opcode == APR_OP_ADM_DEVICE_OPEN_RSP_V8) {
             uint32_t openStatus = 0;
             if (!apr_adm_device_open_rsp(&m, &openStatus, &gAudio.coppId))
-                kprintf("[apr] copp=%d status=%d\n", gAudio.coppId, openStatus);
+                IOLog("[apr] copp=%d status=%d\n", gAudio.coppId, openStatus);
         }
         if (m.opcode == APR_OP_ASM_MEM_MAP_RSP) {
             uint32_t handle = 0;
@@ -722,6 +752,9 @@ void inboxFired(OSObject *, IOInterruptEventSource *, int) {
             if (doneRegion < kRegions && (gAudio.busyMask & (1u << doneRegion))) {
                 gAudio.busyMask &= ~(1u << doneRegion);
                 gAudio.completed++;
+                if (gAudio.completed == 1u) {
+                    IOLog("[apr] first write_done region=%u status=%u\n", doneRegion, doneStatus);
+                }
                 if (doneStatus) gAudio.doneErr++;
                 if (gAudio.step >= (int)kSteps && gAudio.pcmVa) issueWrite();
             }
@@ -756,14 +789,43 @@ void paceFired(OSObject *, IOTimerEventSource *) {
     gAudio.pace->setTimeoutMS(kRetryMs);
 }
 
+IOMemoryMap *gPcmLowMap;
+
 bool setupPcm() {
+    // SM8250 LPASS audio ION SMMU (SID 0x1801) encodes the 4-bit stream tag (kSidTag = 1ULL << 32)
+    // in bits [35:32], so the PCM DMA physical address MUST stay strictly below 4 GiB!
+    // On TB371FC XNU's 3.5 GiB window sits at 0xFFE00000..0x1DFE00000 (almost all > 4 GiB), while
+    // 0xC0000000..0xCE000000 is verified UEFI DXE Heap conventional DRAM untouched after ExitBootServices.
+    uint64_t chosen = 0xC8000000ULL;
+    (void)PE_parse_boot_argn("tb371-audio-pa", &chosen, sizeof(chosen));
+    if (chosen && chosen < 0x100000000ULL) {
+        volatile uint8_t *va = nullptr;
+        if (mapRegion(chosen, kRegions * kRegionBytes, gPcmLowMap, va, kIOMapWriteCombineCache)) {
+            wcZeroBytes(va, kRegions * kRegionBytes);
+            __asm__ volatile("dsb sy" ::: "memory");
+            gAudio.pcmVa = const_cast<uint8_t *>(va);
+            gAudio.pcmPa = chosen;
+            IOLog("[apr] pcm low-ddr pa=0x%llx va=%p bytes=%u (WC)\n",
+                  (unsigned long long)gAudio.pcmPa, gAudio.pcmVa, kRegions * kRegionBytes);
+            return true;
+        }
+    }
     gAudio.pcm = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous,
-        kRegions * kRegionBytes, 0xfffffffffffff000ull);
-    if (!gAudio.pcm || gAudio.pcm->prepare() != kIOReturnSuccess) return false;
+        kRegions * kRegionBytes, 0x00000000fffff000ull);
+    if (!gAudio.pcm || gAudio.pcm->prepare() != kIOReturnSuccess) {
+        IOLog("[apr] setupPcm alloc/prepare failed\n");
+        return false;
+    }
     gAudio.pcmVa = static_cast<uint8_t *>(gAudio.pcm->getBytesNoCopy());
     gAudio.pcmPa = gAudio.pcm->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
-    return gAudio.pcmVa && gAudio.pcmPa;
+    IOLog("[apr] pcm pa=0x%llx va=%p bytes=%u\n",
+          (unsigned long long)gAudio.pcmPa, gAudio.pcmVa, kRegions * kRegionBytes);
+    if (!gAudio.pcmVa || !gAudio.pcmPa || (gAudio.pcmPa + kRegions * kRegionBytes) > 0x100000000ULL) {
+        IOLog("[apr] pcm pa out of 32-bit LPASS window: 0x%llx\n", (unsigned long long)gAudio.pcmPa);
+        return false;
+    }
+    return true;
 }
 
 struct SmmuWindow {
@@ -787,9 +849,9 @@ bool setupSmmu() {
     struct smmu_plan plan = smmu_plan_bypass(&io, kLpassSid, gAudio.pcmPa, kRegions * kRegionBytes);
     const char *error = plan.error ? plan.error : smmu_configure_bypass(&io, &plan, kLpassSid);
     if (plan.slot > 127u)
-        kprintf("[apr] smmu %s slot=none bank=%u\n", error ? error : "ok", plan.bank);
+        IOLog("[apr] smmu %s slot=none bank=%u\n", error ? error : "ok", plan.bank);
     else
-        kprintf("[apr] smmu %s slot=%u bank=%u smr=0x%08x s2cr=0x%08x\n",
+        IOLog("[apr] smmu %s slot=%u bank=%u smr=0x%08x s2cr=0x%08x\n",
                 error ? error : "ok", plan.slot, plan.bank,
                 io.rd(io.ctx, 0x800u + 4u * plan.slot), io.rd(io.ctx, 0xc00u + 4u * plan.slot));
     return error == nullptr;
