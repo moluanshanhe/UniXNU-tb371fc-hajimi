@@ -118,9 +118,9 @@ jobs:
       - name: Upload 21H461 Bluetooth inspection report
         uses: actions/upload-artifact@v4
         with:
-          name: tb371-bt-inspect-21H461-p2
+          name: tb371-bt-inspect-21H461-p3
           retention-days: 7
           if-no-files-found: error
           path: |
-            ${{ runner.temp }}/bt-inspect/pass2.json
-            ${{ runner.temp }}/bt-inspect/disasm_pass2.txt
+            ${{ runner.temp }}/bt-inspect/pass3.json
+            ${{ runner.temp }}/bt-inspect/disasm_pass3.txt
