@@ -44,6 +44,9 @@ extern "C" void j716f_battery_probe(void);
 extern "C" void j716f_gpu_probe(void);
 extern "C" void tb371fc_wifi_probe(void);
 extern "C" void j716f_wifi_init(void) __attribute__((weak_import));
+extern "C" void tb371fc_smartpa_probe(void);
+extern "C" void tb371fc_adsp_probe(void);
+extern "C" void tb371fc_audio_probe(void);
 
 namespace {
 IOService *g_pending_display = nullptr;
@@ -327,6 +330,9 @@ void native_legacy_display_late_probe(void) {
   j716f_gpu_probe();
   tb371fc_wifi_probe();
   if (&j716f_wifi_init) j716f_wifi_init();
+  tb371fc_smartpa_probe();
+  tb371fc_adsp_probe();
+  tb371fc_audio_probe();
 
   IOService *display = g_pending_display;
   if (!display) return;
