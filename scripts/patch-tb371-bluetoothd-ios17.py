@@ -203,8 +203,9 @@ def patch(data: bytes):
     cave = CAVE_START
 
     # 1. Platform factory: force THIRD_PARTY_DONGLE (0) in the 3 BCM_4357 sites,
-    #    at the shared BTControllerModel ctor thunk (0x1002d50e4), and bypass
-    #    unknown-product null-model abort (0x10031cc90).
+    #    at the shared BTControllerModel ctor thunk (0x1002d50e4), bypass
+    #    unknown-product null-model abort (0x10031cc90), and return false from the
+    #    kern.hv_vmm_present virtual machine check (0x10037792c) so chip init runs.
     for va in (0x10031B544, 0x10031C99C, 0x10031C9F0):
         im.expect(va, [movz_w(1, 0xF)])
         im.put(va, [movz_w(1, 0)])
@@ -220,16 +221,20 @@ def patch(data: bytes):
     im.expect(0x10031CC90, [cbz_w(0x10031CC90, 0, 0x10031CD10)])
     im.put(0x10031CC90, [NOP])
 
+    im.expect(0x10037792C, [STP_FP, MOV_FP])
+    im.put(0x10037792C, [movz_w(0, 0), RET])
+
     # 2. Chip registration 0x1001e1dc8: accept 0..0xf9f (was 1..0xf9f).
     im.expect(0x1001E1DC8, [0x51000409, 0x713E793F])
     im.put(0x1001E1DC8, [cmp_w_imm(0, 0xF9F), NOP])
 
     # 3. Vendor init 0x1001e1cdc (error site 0x1001e1d68, w19 == chip):
     #    chip 0 -> bzero ops table (0x100931940, 0x878 bytes), clear vendor event handler
-    #    (0x1009321b8) and command-complete hooks (0x100931188, 0x1009311a8), jump to epilogue.
+    #    (0x1009321b8) and command-complete hooks (0x100931180, 0x100931188, 0x1009311a8),
+    #    return 0 via epilogue.
     im.expect(0x1001E1D68, [movz_w(0, 2)])
     vendor_init_type0 = cave
-    orig_vendor_err = cave + 11 * 4
+    orig_vendor_err = cave + 13 * 4
     cave = assemble(im, cave, [
         lambda pc: cbnz_w(pc, 19, orig_vendor_err),
         lambda pc: adrp(pc, 0, 0x100931000),
@@ -239,8 +244,10 @@ def patch(data: bytes):
         lambda pc: adrp(pc, 8, 0x100932000),
         str_x(XZR, 8, 0x1B8),
         lambda pc: adrp(pc, 8, 0x100931000),
+        str_x(XZR, 8, 0x180),
         str_x(XZR, 8, 0x188),
         str_x(XZR, 8, 0x1A8),
+        movz_w(0, 0),
         lambda pc: b(pc, 0x1001E1DA0),
         movz_w(0, 2),
         lambda pc: b(pc, 0x1001E1D6C),
@@ -365,6 +372,42 @@ def patch(data: bytes):
     ])
     im.put(0x1005A405C, [b(0x1005A405C, adv_start)])
 
+    # 9b. LE random address refresh & advertising-set address fixes:
+    #     - Queue 0x2005 (SetRandomAddress, id 0xa5) up front in _refreshLeAddressHelper
+    #       (0x10020eb00) so an early scan enable does not fail with Invalid Parameters.
+    #     - Always send 0x2035 (SetAdvertisingSetRandomAddress) on set start (0x1001f5c5c)
+    #       even if a prior pre-create refresh cached the address after controller rejection.
+    #     - Run the native finish/clear-busy-flag path (0x1002112e8 + 0x10018c08c) when
+    #       non-connectable resolvable address generation falls back (0x10020edf0),
+    #       preventing the 10s address-rotation watchdog restart (reason 4074).
+    im.expect(0x10020EB00, [bl(0x10020EB00, 0x10020CEF8)])
+    addr_first = cave
+    addr_skip = cave + 8 * 4
+    cave = assemble(im, cave, [
+        lambda pc: bl(pc, 0x10020CEF8),
+        ldrb_w(8, 19, 0),
+        lambda pc: cbz_w(pc, 8, addr_skip),
+        add_imm(8, 19, 1),
+        str_x(8, 31, 0),
+        0xAA1F03E1,  # mov x1, xzr
+        movz_w(0, 0xA5),
+        lambda pc: bl(pc, 0x100050934),
+        lambda pc: b(pc, 0x10020EB04),
+    ])
+    im.put(0x10020EB00, [b(0x10020EB00, addr_first)])
+
+    im.expect(0x1001F5C5C, [cbz_w(0x1001F5C5C, 8, 0x1001F5CB8)])
+    im.put(0x1001F5C5C, [NOP])
+
+    im.expect(0x10020EDF0, [b(0x10020EDF0, 0x10020EC20)])
+    addr_fallback = cave
+    cave = assemble(im, cave, [
+        lambda pc: bl(pc, 0x1002112E8),
+        lambda pc: bl(pc, 0x10018C08C),
+        lambda pc: b(pc, 0x10020EC20),
+    ])
+    im.put(0x10020EDF0, [b(0x10020EDF0, addr_fallback)])
+
     # 10. Volatile root keys fallback in readRootKeys (0x10062dfd4):
     #     Still reads/writes real Keychain when available, but generates volatile keys
     #     instead of aborting/restarting bluetoothd if Keychain returns -34019 or write failure.
@@ -426,6 +469,8 @@ def patch(data: bytes):
         "publish_trampoline": hex(pub_entry),
         "h4_prestop": hex(h4_prestop),
         "advertising_start": hex(adv_start),
+        "address_first": hex(addr_first),
+        "address_fallback": hex(addr_fallback),
         "dylib": DYLIB.decode(),
     }
     return out, info
