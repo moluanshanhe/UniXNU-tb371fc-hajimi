@@ -37,6 +37,7 @@ int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint
 int armcpu_spi_share(uint32_t, void (*)(void *), void *) __attribute__((weak_import));
 int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 int tb371_rpmh_write(const char *name, uint32_t word, uint32_t value) __attribute__((weak_import));
+uint32_t tb371_gcc_vote1_update(volatile uint32_t *gcc, uint32_t setBits, uint32_t clrBits) __attribute__((weak_import));
 extern volatile int native_gpu_addon_stage __attribute__((weak_import));
 extern volatile uint32_t tb371_wifi_stats[28] __attribute__((weak_import));
 
@@ -216,8 +217,13 @@ bool waitCbcr(uint32_t reg, bool allowHwCtl) {
     return false;
 }
 
-/* Safely update GCC vote register 0x52008 without ever touching PCIe0 Wi-Fi bits 0..5. */
+/* Safely update GCC vote register 0x52008 without ever touching PCIe0 Wi-Fi bits 0..5
+ * or racing against QUP0 SE3 battery I2C (bit 13). */
 bool gccVoteBits(uint32_t bits, bool enable) {
+    if (&tb371_gcc_vote1_update) {
+        (void)tb371_gcc_vote1_update(bt.gcc.va, enable ? bits : 0u, enable ? 0u : bits);
+        return true;
+    }
     const uint32_t cur = grd(TB371_BT_GCC_VOTE);
     const uint32_t next = tb371_bt_vote_next(cur, bits, enable ? 1 : 0);
     gwr(TB371_BT_GCC_VOTE, next);

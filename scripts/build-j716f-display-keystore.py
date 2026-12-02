@@ -1159,7 +1159,7 @@ def main() -> None:
         clang,
         battery_src,
         battery_late,
-        ['-I', str(power_dir)],
+        ['-I', str(power_dir), '-I', str(audio_dir)],
         allow_warnings=False,
     )
     compile_cxx_from_record(

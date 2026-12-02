@@ -500,4 +500,24 @@ __attribute__((weak)) uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, un
 __attribute__((weak)) volatile uint32_t native_ufs_dpu_state = 0;
 __attribute__((weak)) int native_gpu_trace_enabled(void) { return 0; }
 __attribute__((weak)) void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
+
+// Spinlock-serialized read-modify-write for SM8250 GCC_APCS_CLOCK_BRANCH_ENA_VOTE_1 (0x52008),
+// shared between PCIe0 Wi-Fi (bits 0..5, never cleared here), QUP0 SE6 Bluetooth IBS (bit 16),
+// QUP0 SE3 MM8013 Battery I2C (bit 13), and QUP0 wrapper clocks (bits 6..9).
+uint32_t tb371_gcc_vote1_update(volatile uint32_t *gcc, uint32_t setBits, uint32_t clrBits) {
+  static volatile uint32_t gVote1Spin = 0u;
+  if (!gcc) return 0u;
+  const uint32_t kPcie0Mask = 0x3fu;
+  const uint32_t safeSet = setBits & ~kPcie0Mask;
+  const uint32_t safeClr = clrBits & ~kPcie0Mask;
+  while (__atomic_exchange_n(&gVote1Spin, 1u, __ATOMIC_ACQUIRE) != 0u) {
+    __asm__ volatile("yield" ::: "memory");
+  }
+  const uint32_t cur = gcc[0x52008u / 4u];
+  const uint32_t next = (cur | safeSet) & ~safeClr;
+  gcc[0x52008u / 4u] = next;
+  __asm__ volatile("dsb sy" ::: "memory");
+  __atomic_store_n(&gVote1Spin, 0u, __ATOMIC_RELEASE);
+  return next;
+}
 }
