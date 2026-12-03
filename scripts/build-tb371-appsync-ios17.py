@@ -425,7 +425,7 @@ def main():
         ent_dir = Path(ent_tmp)
 
         appinst_bin = appsync_dir / "libexec/unixnu-appinst"
-        run("xcrun", "clang", *common_flags, SRC_DIR / "appinst.m", "-o", appinst_bin)
+        run("xcrun", "clang", *common_flags, SRC_DIR / "appinst.m", "-lz", "-o", appinst_bin)
         appinst_bin.chmod(0o755)
         appinst_ent = ent_dir / "appinst.plist"
         appinst_ent.write_bytes(plistlib.dumps({
@@ -438,7 +438,7 @@ def main():
         adhoc_sign(appinst_bin, "org.unixnu.appinst", appinst_ent)
 
         appinstd_bin = appsync_dir / "libexec/unixnu-appinstd"
-        run("xcrun", "clang", *common_flags, SRC_DIR / "appinstd.m", "-o", appinstd_bin)
+        run("xcrun", "clang", *common_flags, SRC_DIR / "appinstd.m", "-lz", "-o", appinstd_bin)
         appinstd_bin.chmod(0o755)
         appinstd_ent = ent_dir / "appinstd.plist"
         appinstd_ent.write_bytes(plistlib.dumps({

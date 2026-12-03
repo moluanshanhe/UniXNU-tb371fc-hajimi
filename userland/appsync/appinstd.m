@@ -20,6 +20,7 @@
 #import <sys/stat.h>
 #import <sys/time.h>
 #import <unistd.h>
+#import "IpaZipInfo.h"
 
 static const uint16_t kListenPort = 18080;
 static const uint64_t kMaxIpaBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
@@ -162,10 +163,62 @@ static BOOL checkLdidLoaded(void) {
     return cached == 1;
 }
 
-static void handleInstall(int fd, uint64_t contentLength, const uint8_t *initialBuf, size_t initialLen) {
+static NSString *extractBundleIdentifier(NSString *ipaPath, NSString **outName, int *outCode) {
+    int fd = open(ipaPath.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (outCode) *outCode = -100;
+        return nil;
+    }
+    uint8_t *raw = NULL;
+    size_t len = 0;
+    int rc = ipa_extract_info_plist(fd, &raw, &len);
+    close(fd);
+    if (outCode) *outCode = rc;
+    if (rc != 0 || !raw) return nil;
+    NSData *data = [NSData dataWithBytesNoCopy:raw length:len freeWhenDone:YES];
+    id plist = [NSPropertyListSerialization propertyListWithData:data options:NSPropertyListImmutable format:NULL error:nil];
+    if ([plist isKindOfClass:[NSDictionary class]]) {
+        id bid = plist[@"CFBundleIdentifier"];
+        id name = plist[@"CFBundleDisplayName"] ?: plist[@"CFBundleName"];
+        if (outName && [name isKindOfClass:[NSString class]]) *outName = (NSString *)name;
+        if ([bid isKindOfClass:[NSString class]] && [(NSString *)bid length] > 0) {
+            return (NSString *)bid;
+        }
+    }
+    return nil;
+}
+
+static NSString *formatErrorChain(NSError *err) {
+    if (!err) return @"Unknown error";
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSError *cur = err;
+    for (int depth = 0; cur && depth < 6; ++depth) {
+        NSString *desc = cur.localizedDescription ?: @"unknown";
+        NSString *fn = cur.userInfo[@"FunctionName"];
+        if ([fn isKindOfClass:[NSString class]] && fn.length > 0) {
+            [parts addObject:[NSString stringWithFormat:@"%@ [%@:%ld %@]", desc, cur.domain ?: @"?", (long)cur.code, fn]];
+        } else {
+            [parts addObject:[NSString stringWithFormat:@"%@ [%@:%ld]", desc, cur.domain ?: @"?", (long)cur.code]];
+        }
+        id under = cur.userInfo[NSUnderlyingErrorKey];
+        cur = [under isKindOfClass:[NSError class]] ? (NSError *)under : nil;
+    }
+    return [parts componentsJoinedByString:@" -> "];
+}
+
+static void handleInstall(int fd, NSString *reqPath, uint64_t contentLength, const uint8_t *initialBuf, size_t initialLen) {
     if (contentLength < 100 || contentLength > kMaxIpaBytes) {
         sendJSON(fd, 400, "Bad Request", @{@"ok": @NO, @"error": @"Invalid Content-Length for .ipa"});
         return;
+    }
+    NSString *overrideBid = nil;
+    NSRange q = [reqPath rangeOfString:@"bundle_id="];
+    if (q.location != NSNotFound) {
+        NSString *rest = [reqPath substringFromIndex:q.location + q.length];
+        NSRange amp = [rest rangeOfString:@"&"];
+        NSString *rawBid = (amp.location != NSNotFound) ? [rest substringToIndex:amp.location] : rest;
+        NSString *decoded = [rawBid stringByRemovingPercentEncoding];
+        if (decoded.length > 0) overrideBid = decoded;
     }
     NSString *dir = [@"/private/var/tmp" stringByAppendingPathComponent:
         [@"unixnu-inst-" stringByAppendingString:NSUUID.UUID.UUIDString]];
@@ -176,6 +229,7 @@ static void handleInstall(int fd, uint64_t contentLength, const uint8_t *initial
         sendJSON(fd, 500, "Internal Server Error", @{@"ok": @NO, @"error": fmErr.localizedDescription ?: @"mkdir failed"});
         return;
     }
+    (void)chmod(dir.fileSystemRepresentation, 0755);
     NSString *ipaPath = [dir stringByAppendingPathComponent:@"upload.ipa"];
     int outFd = open(ipaPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (outFd < 0) {
@@ -225,6 +279,7 @@ static void handleInstall(int fd, uint64_t contentLength, const uint8_t *initial
     }
     free(chunk);
     close(outFd);
+    (void)chmod(ipaPath.fileSystemRepresentation, 0644);
 
     if (!ioOk || received != contentLength) {
         [fm removeItemAtPath:dir error:nil];
@@ -239,7 +294,19 @@ static void handleInstall(int fd, uint64_t contentLength, const uint8_t *initial
         return;
     }
 
-    recordLog([NSString stringWithFormat:@"Received .ipa (%llu bytes), starting install...", received]);
+    NSString *appName = nil;
+    int zipRc = 0;
+    NSString *bundleId = overrideBid ?: extractBundleIdentifier(ipaPath, &appName, &zipRc);
+    if (!bundleId.length) {
+        [fm removeItemAtPath:dir error:nil];
+        NSString *msg = [NSString stringWithFormat:@"无法从 .ipa 解析 Payload/*.app/Info.plist 的 CFBundleIdentifier (zip_rc=%d)", zipRc];
+        recordLog(msg);
+        sendJSON(fd, 400, "Bad Request", @{@"ok": @NO, @"error": msg});
+        return;
+    }
+
+    recordLog([NSString stringWithFormat:@"Received .ipa (%llu bytes, bundleId=%@, name=%@), starting install...",
+        received, bundleId, appName ?: @"?"]);
     struct timeval t0, t1;
     gettimeofday(&t0, NULL);
 
@@ -254,7 +321,10 @@ static void handleInstall(int fd, uint64_t contentLength, const uint8_t *initial
                 userInfo:@{NSLocalizedDescriptionKey: @"LSApplicationWorkspace unavailable"}];
         } else {
             NSURL *url = [NSURL fileURLWithPath:ipaPath];
-            NSDictionary *opts = @{@"ApplicationType": @"User"};
+            NSDictionary *opts = @{
+                @"CFBundleIdentifier": bundleId,
+                @"ApplicationType": @"User",
+            };
             installed = ((BOOL (*)(id, SEL, NSURL *, NSDictionary *, NSError **))objc_msgSend)(
                 ws, instSel, url, opts, &instErr);
         }
@@ -269,13 +339,12 @@ static void handleInstall(int fd, uint64_t contentLength, const uint8_t *initial
     gettimeofday(&t1, NULL);
     long long ms = (long long)(t1.tv_sec - t0.tv_sec) * 1000LL + (t1.tv_usec - t0.tv_usec) / 1000LL;
     if (installed) {
-        recordLog([NSString stringWithFormat:@"Install OK (%llu bytes, %lld ms)", received, ms]);
-        sendJSON(fd, 200, "OK", @{@"ok": @YES, @"bytes": @(received), @"ms": @(ms)});
+        recordLog([NSString stringWithFormat:@"Install OK (%@, %llu bytes, %lld ms)", bundleId, received, ms]);
+        sendJSON(fd, 200, "OK", @{@"ok": @YES, @"bundleId": bundleId, @"bytes": @(received), @"ms": @(ms)});
     } else {
-        NSString *errDesc = instErr ? [NSString stringWithFormat:@"%@ (domain=%@ code=%ld)",
-            instErr.localizedDescription ?: @"unknown", instErr.domain ?: @"?", (long)instErr.code] : @"Unknown error";
-        recordLog([NSString stringWithFormat:@"Install FAILED (%lld ms): %@", ms, errDesc]);
-        sendJSON(fd, 200, "OK", @{@"ok": @NO, @"bytes": @(received), @"ms": @(ms), @"error": errDesc});
+        NSString *errDesc = formatErrorChain(instErr);
+        recordLog([NSString stringWithFormat:@"Install FAILED (%@, %lld ms): %@", bundleId, ms, errDesc]);
+        sendJSON(fd, 200, "OK", @{@"ok": @NO, @"bundleId": bundleId, @"bytes": @(received), @"ms": @(ms), @"error": errDesc});
     }
 }
 
@@ -328,9 +397,12 @@ static void *clientThread(void *arg) {
         if ([method isEqualToString:@"GET"] && ([path isEqualToString:@"/"] || [path hasPrefix:@"/index"])) {
             sendResponse(fd, 200, "OK", "text/html; charset=utf-8", [indexHTML() dataUsingEncoding:NSUTF8StringEncoding]);
         } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/status"]) {
-            NSString *asLog = [NSString stringWithContentsOfFile:@"/private/var/tmp/unixnu-appsync.log"
-                                                        encoding:NSUTF8StringEncoding error:nil] ?: @"";
-            if (asLog.length > 8192) asLog = [asLog substringFromIndex:asLog.length - 8192];
+            NSMutableString *asLog = [NSMutableString string];
+            for (NSString *lp in @[@"/private/var/tmp/unixnu-appsync.log", @"/private/var/installd/tmp/unixnu-appsync.log"]) {
+                NSString *s = [NSString stringWithContentsOfFile:lp encoding:NSUTF8StringEncoding error:nil];
+                if (s.length > 0) [asLog appendFormat:@"--- %@ ---\n%@", lp, s];
+            }
+            if (asLog.length > 8192) [asLog deleteCharactersInRange:NSMakeRange(0, asLog.length - 8192)];
             NSArray *daemonLogs = nil;
             @synchronized (gRecentLogs) { daemonLogs = [gRecentLogs copy] ?: @[]; }
             sendJSON(fd, 200, "OK", @{
@@ -346,7 +418,7 @@ static void *clientThread(void *arg) {
                 static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
                 (void)writeAll(fd, cont, sizeof(cont) - 1);
             }
-            handleInstall(fd, contentLength, buf + hdrLen, have - hdrLen);
+            handleInstall(fd, path, contentLength, buf + hdrLen, have - hdrLen);
         } else {
             sendJSON(fd, 404, "Not Found", @{@"ok": @NO, @"error": @"Not Found"});
         }

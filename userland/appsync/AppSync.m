@@ -40,6 +40,9 @@ static ASBoolOption gOptions[4] = {
 static void logStatus(NSString *line) {
     NSLog(@"%@", line);
     int fd = open("/private/var/tmp/unixnu-appsync.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        fd = open("/private/var/installd/tmp/unixnu-appsync.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    }
     if (fd >= 0) {
         NSString *entry = [NSString stringWithFormat:@"[pid=%d] %@\n", (int)getpid(), line];
         NSData *utf8 = [entry dataUsingEncoding:NSUTF8StringEncoding];
